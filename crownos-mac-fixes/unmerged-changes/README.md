@@ -5,8 +5,8 @@ forks had no commits ahead of their official `Crown-OS` parents; the changes bel
 unmerged `m5-desktop` branch, except the additional CrownUI branch noted below.
 
 These are archival review material. The Mac package workflow does not apply them. Rebase and review
-against the current CrownOS workspace before using any patch. Claude/session attribution has been
-removed from the patch metadata.
+against the current CrownOS workspace before using any patch. Tool-generated attribution metadata
+has been removed from the patches.
 
 | Personal fork | Change | Patch |
 |---|---|---|
