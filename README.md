@@ -6,6 +6,7 @@ Mac package build checks out this repository and applies the patches before buil
 | Path | Contents |
 |---|---|
 | [`crownos-mac-fixes/`](crownos-mac-fixes) | Workspace patches for the Crown compositor and CrownConnect file sharing |
+| [`reference/`](reference) | Unmerged personal-fork changes preserved for review; these are not applied to builds |
 | [CrownOS iOS file sharing](https://github.com/Crown-OS/crownos-ios-fileshare) | CrownLink iPhone app, FFSPKit, protocol spec and interop checks |
 
 The patches cover:
@@ -28,3 +29,8 @@ crownos-mac-patches/crownos-mac-fixes/apply.sh crownos
 The fileshare-linux change depends on the ffsp-protocol change. The compositor patch applies to an
 independent component. Remove a patch when its upstream change is merged and the workspace pins
 include it.
+
+The CrownOS packages workflow checks out this repository and runs
+`crownos-mac-fixes/apply.sh` before compiling the workspace. That is where source patches are
+applied; the image workflow layers the resulting packages into the image. Unmerged changes are
+kept under `reference/unmerged-changes/` and are not applied to Mac builds.

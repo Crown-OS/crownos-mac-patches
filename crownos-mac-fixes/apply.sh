@@ -1,12 +1,12 @@
 #!/bin/sh
-# Applies the file share fixes to a CrownOS workspace checkout.
+# Applies the pending Mac compatibility fixes to a CrownOS workspace checkout.
 #
 #   crownos-mac-fixes/apply.sh WORKSPACE
 #
 # WORKSPACE is a clone of Crown-OS/crownos with its submodules (as the
 # crownos-mac "CrownOS packages" action makes). Each folder here is named after
-# the submodule its patches go into; they are applied in order with git am, so
-# the commits keep their author and Signed-off-by lines.
+# the submodule its patches go into. Only component folders in this directory
+# are applied; the unmerged archive lives under the repository's reference/.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)

@@ -21,5 +21,5 @@ has been removed from the patches.
 | `crownui` | Keep paused-window images from filling GPU memory | `crownui-paused-window-image-leak.patch` |
 
 The CrownUI fix branch and its `m5-desktop` branch pointed to the same commit, so it is stored once.
-The separate compositor M5 work is preserved under `../../reference/m5-desktop/`. The PR 32
-production fix is under `../crownpositor/` and is applied by the package workflow.
+The separate compositor M5 work is preserved under `../m5-desktop/`. The PR 32 production fix is
+under `../../crownos-mac-fixes/crownpositor/` and is applied by the package workflow.
