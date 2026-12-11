@@ -1,0 +1,84 @@
+From f7ee2c50c6bc5d7e6e6a52f6dd2a0baf9a5f6fe4 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:29:08 +0530
+Subject: [PATCH 2/3] Smooth the liquid frost: spiral taps per copy, one level
+ shallower
+
+The open animation read each half-size copy with one bilinear tap, so a
+large window magnified from a small copy showed soft blocks. Read each copy
+with the 8-tap golden-angle spiral the resize blur uses, a texel and a half
+of that copy wide, scaled by how much of the window is still frosted, so a
+revealed window stays sharp. The frost now reaches 5 halvings, not 6.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ compositor/src/shaders/warp/liquid.frag | 22 +++++++++++++++++++---
+ compositor/src/shaders/warp/mod.rs      |  7 +++++--
+ 2 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/compositor/src/shaders/warp/liquid.frag b/compositor/src/shaders/warp/liquid.frag
+index 14b5c2f..f8f7ecb 100644
+--- a/compositor/src/shaders/warp/liquid.frag
++++ b/compositor/src/shaders/warp/liquid.frag
+@@ -8,8 +8,12 @@
+ precision highp float;
+ 
+ // The frost reads small copies of the window, each half the size of the one
+-// before (drawn by the GPU, in place of mipmaps): a blur dozens of pixels wide
+-// for the cost of two texture fetches.
++// before (drawn by the GPU, in place of mipmaps), and blends the two around its
++// depth. A small golden-angle spiral of taps, a texel and a half of each copy
++// wide, smooths the blocks that magnifying a small copy alone would show.
++const int FROST_TAPS = 8;
++const float FROST_SPREAD = 1.5;
++const float GOLDEN_ANGLE = 2.39996323;
+ // How far the glass is lifted towards white, all over and at its rim.
+ const float SHEEN = 0.10;
+ const float RIM_SHEEN = 0.22;
+@@ -53,7 +57,19 @@ void main() {
+ 
+     float reveal = shape.z;
+     vec2 at = content.xy + v_grid * content.zw;
+-    vec4 window = mix(texture(tex, at), texture(softer, at), blend);
++    // A window wholly revealed reads one place: itself, sharp.
++    float spread = FROST_SPREAD * (1.0 - reveal);
++    vec2 sharper_reach = spread / vec2(textureSize(tex, 0));
++    vec2 softer_reach = spread / vec2(textureSize(softer, 0));
++    vec4 sharp = vec4(0.0);
++    vec4 soft = vec4(0.0);
++    for (int i = 0; i < FROST_TAPS; i++) {
++        float t = (float(i) + 0.5) / float(FROST_TAPS);
++        vec2 direction = vec2(cos(float(i) * GOLDEN_ANGLE), sin(float(i) * GOLDEN_ANGLE)) * sqrt(t);
++        sharp += texture(tex, at + direction * sharper_reach);
++        soft += texture(softer, at + direction * softer_reach);
++    }
++    vec4 window = mix(sharp, soft, blend) / float(FROST_TAPS);
+     float rim = 1.0 - smoothstep(0.0, RIM_WIDTH, -d);
+     vec3 frost = mix(window.rgb / max(window.a, 1e-3), vec3(1.0), SHEEN + RIM_SHEEN * rim);
+     vec4 body = mix(vec4(frost, 1.0), window, reveal);
+diff --git a/compositor/src/shaders/warp/mod.rs b/compositor/src/shaders/warp/mod.rs
+index 6ce0346..77f0a8c 100644
+--- a/compositor/src/shaders/warp/mod.rs
++++ b/compositor/src/shaders/warp/mod.rs
+@@ -101,8 +101,11 @@ pub struct ResizeBlurProgram {
+     blend: Location,
+ }
+ 
+-/// How many halvings the frost and the resize blur reach at their strongest.
++/// How many halvings the resize blur reaches at its strongest.
+ const MAX_BLUR_LEVEL: f32 = 6.0;
++/// How many halvings the liquid frost reaches: one fewer than the resize blur, because a large
++/// window magnified from its smallest copy shows blocks even through the frost's taps.
++const MAX_FROST_LEVEL: f32 = 5.0;
+ /// The texture unit of the softer of the two levels a blur blends.
+ const SOFTER_UNIT: u32 = 2;
+ 
+@@ -341,7 +344,7 @@ impl LiquidProgram {
+         ];
+         unsafe {
+             let (sharper, softer, blend) =
+-                levels_around(draw, (1.0 - uniforms.reveal) * MAX_BLUR_LEVEL);
++                levels_around(draw, (1.0 - uniforms.reveal) * MAX_FROST_LEVEL);
+             let draw = WarpDraw {
+                 texture: sharper,
+                 ..*draw

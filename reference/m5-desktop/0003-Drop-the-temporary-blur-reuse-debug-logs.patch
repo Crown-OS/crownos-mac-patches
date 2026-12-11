@@ -1,0 +1,49 @@
+From ca84f013e95afcff1248e06bffb12c8ed90fd7a9 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:31:41 +0530
+Subject: [PATCH 3/3] Drop the temporary blur reuse debug logs
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ compositor/src/rendering/blur/backdrop.rs | 7 -------
+ compositor/src/rendering/blur/scene.rs    | 2 --
+ 2 files changed, 9 deletions(-)
+
+diff --git a/compositor/src/rendering/blur/backdrop.rs b/compositor/src/rendering/blur/backdrop.rs
+index 198eca7..934755d 100644
+--- a/compositor/src/rendering/blur/backdrop.rs
++++ b/compositor/src/rendering/blur/backdrop.rs
+@@ -344,13 +344,6 @@ impl BlurBackdrop {
+         );
+ 
+         let blur = !footprint.is_empty();
+-        tracing::debug!(
+-            target: "blur_reuse",
+-            base = base.is_some(),
+-            dirty_px = dirty.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
+-            stale_px = stale.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
+-            "backdrop"
+-        );
+         if blur {
+             crate::backend::kms::frame_timing::count_blur(
+                 footprint
+diff --git a/compositor/src/rendering/blur/scene.rs b/compositor/src/rendering/blur/scene.rs
+index 5490ef8..ea276d9 100644
+--- a/compositor/src/rendering/blur/scene.rs
++++ b/compositor/src/rendering/blur/scene.rs
+@@ -189,7 +189,6 @@ impl BaseRecord {
+             .as_ref()
+             .filter(|base| &base.id == id && base.key == key)
+         else {
+-            tracing::debug!(target: "blur_reuse", ?id, ?key, previous = ?self.0.as_ref().map(|b| (&b.id, b.key)), "base miss");
+             return dirty.to_vec();
+         };
+         let mut stale = region::subtract(dirty.iter().copied(), base.valid.iter().copied());
+@@ -207,7 +206,6 @@ impl BaseRecord {
+         footprint: &[Rectangle<i32, Physical>],
+     ) {
+         let Some(id) = base_id else {
+-            tracing::debug!(target: "blur_reuse", footprint_px = footprint.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(), "foreign pass");
+             if let Some(base) = self.0.as_mut() {
+                 base.valid =
+                     region::subtract(base.valid.iter().copied(), footprint.iter().copied());

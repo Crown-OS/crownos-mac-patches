@@ -1,0 +1,2422 @@
+From a5b1571c4d161f6993954b48f4eca0597d8fa29d Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:20 +0530
+Subject: [PATCH 1/3] M5 desktop work: split GPU, realtime frames, fullscreen
+ desktops
+
+- KMS: on SoCs with a separate display controller (Apple apple-drm),
+  scan out on the device with connectors and render on the GPU node.
+- Reap the children the compositor spawns.
+- Run the main thread at SCHED_RR priority 2 (needs CAP_SYS_NICE;
+  CROWN_NO_REALTIME=1 turns it off).
+- Window animations: GPU half-size copies instead of mipmaps, which some
+  drivers build on the CPU; repaint a canvas only when its content changes.
+- Full screen on a desktop of its own on floating workspaces; the green
+  button goes full screen there.
+- Swap Control and Super through XKB options.
+- Super+Tab and Super+Shift+Tab wrap round the desktops.
+- Trusted-executable entries ending in / trust a folder.
+- Frame timing and blur work from the stutter investigation.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ Cargo.lock                                    |   1 +
+ compositor/Cargo.toml                         |   1 +
+ compositor/src/backend/kms/frame_timing.rs    | 156 ++++++++++++++++
+ compositor/src/backend/kms/mod.rs             |  14 +-
+ compositor/src/backend/kms/split_gpu.rs       |  50 +++++
+ compositor/src/backend/kms/surface.rs         |  12 +-
+ compositor/src/input/decoration.rs            |   3 +-
+ compositor/src/input/keyboard/xkb.rs          |  39 +++-
+ compositor/src/input/shortcuts/action.rs      |  15 +-
+ compositor/src/input/shortcuts/defaults.rs    |   4 +-
+ compositor/src/input/trackpad/mod.rs          |   6 +-
+ compositor/src/lib.rs                         |   4 +
+ compositor/src/realtime.rs                    |  58 ++++++
+ compositor/src/rendering/blur/backdrop.rs     | 148 +++++++++------
+ compositor/src/rendering/blur/content.rs      |  65 +++++--
+ compositor/src/rendering/blur/scene.rs        | 176 ++++++++++++++++++
+ compositor/src/rendering/frame.rs             |   2 +-
+ .../src/rendering/overview/thumbnail.rs       |  12 +-
+ compositor/src/rendering/painter/thumbnail.rs |   6 +-
+ compositor/src/rendering/warp/canvas.rs       | 119 ++++++++++--
+ compositor/src/rendering/warp/element.rs      |   1 +
+ compositor/src/shaders/warp/liquid.frag       |  13 +-
+ compositor/src/shaders/warp/mod.rs            |  83 ++++++++-
+ compositor/src/shaders/warp/resize_blur.frag  |  30 +--
+ compositor/src/shell/fullscreen_desktop.rs    | 162 ++++++++++++++++
+ compositor/src/shell/mod.rs                   |  20 +-
+ compositor/src/shell/monitor.rs               |  31 +++
+ .../src/shell/tests/fullscreen_desktop.rs     |  72 +++++++
+ compositor/src/shell/tests/mod.rs             |   1 +
+ compositor/src/shell/workspace.rs             |  15 ++
+ compositor/src/shell/workspace_scope/mod.rs   |   2 +-
+ compositor/src/state/actions.rs               |  21 ++-
+ compositor/src/state/wayland.rs               |   2 +-
+ compositor/src/utils/mod.rs                   |   1 +
+ compositor/src/utils/privilege.rs             |  31 ++-
+ compositor/src/utils/reap.rs                  |  14 ++
+ config/src/watch.rs                           |   8 +
+ 37 files changed, 1265 insertions(+), 133 deletions(-)
+ create mode 100644 compositor/src/backend/kms/frame_timing.rs
+ create mode 100644 compositor/src/backend/kms/split_gpu.rs
+ create mode 100644 compositor/src/realtime.rs
+ create mode 100644 compositor/src/shell/fullscreen_desktop.rs
+ create mode 100644 compositor/src/shell/tests/fullscreen_desktop.rs
+ create mode 100644 compositor/src/utils/reap.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index b985617..fdd5309 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -399,6 +399,7 @@ dependencies = [
+  "depthcut",
+  "futures-util",
+  "getrandom 0.3.4",
++ "libc",
+  "lockscreen",
+  "parking_lot",
+  "protocols",
+diff --git a/compositor/Cargo.toml b/compositor/Cargo.toml
+index c705604..322c9be 100644
+--- a/compositor/Cargo.toml
++++ b/compositor/Cargo.toml
+@@ -37,6 +37,7 @@ crownos-protocols = { workspace = true, features = ["server"] }
+ crownos-ipc = { workspace = true, features = ["tokio"] }
+ anyhow = { workspace = true }
+ getrandom = "0.3"
++libc = "0.2.189"
+ thiserror = { workspace = true }
+ calloop = { workspace = true }
+ parking_lot = { workspace = true }
+diff --git a/compositor/src/backend/kms/frame_timing.rs b/compositor/src/backend/kms/frame_timing.rs
+new file mode 100644
+index 0000000..20a9af1
+--- /dev/null
++++ b/compositor/src/backend/kms/frame_timing.rs
+@@ -0,0 +1,156 @@
++//! Frame timing log, to find where a dropped frame spends its time.
++//! Enabled by `CROWN_FRAME_TIMING=1`. The log goes to the journal:
++//! one line for each late animation frame, and one summary each second.
++
++use std::{
++    cell::RefCell,
++    sync::OnceLock,
++    time::{Duration, Instant},
++};
++
++#[derive(Clone, Copy)]
++pub enum Phase {
++    /// Build the render elements: layout, window textures, blur setup.
++    Build,
++    /// Record and submit the GL commands.
++    Draw,
++    /// Wait for the GPU to finish before the frame goes to KMS.
++    GpuWait,
++}
++
++const PHASES: usize = 3;
++const SUMMARY_EVERY: Duration = Duration::from_secs(1);
++
++struct Frame {
++    started: Instant,
++    last_mark: Instant,
++    phases: [Duration; PHASES],
++    elements: usize,
++    blurs: u32,
++    blurred_pixels: i64,
++}
++
++#[derive(Default)]
++struct Summary {
++    opened: Option<Instant>,
++    frames: u32,
++    late: u32,
++    worst: [Duration; PHASES],
++    sum: [Duration; PHASES],
++    most_elements: usize,
++    most_blurs: u32,
++    most_blurred_pixels: i64,
++    previous_animated_start: Option<Instant>,
++}
++
++thread_local! {
++    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
++    static SUMMARY: RefCell<Summary> = RefCell::new(Summary::default());
++}
++
++fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("CROWN_FRAME_TIMING").is_some())
++}
++
++pub fn begin() {
++    if !enabled() {
++        return;
++    }
++    let now = Instant::now();
++    FRAME.set(Some(Frame {
++        started: now,
++        last_mark: now,
++        phases: [Duration::ZERO; PHASES],
++        elements: 0,
++        blurs: 0,
++        blurred_pixels: 0,
++    }));
++}
++
++/// One blur pyramid run while the frame draws, over `pixels` of footprint.
++pub fn count_blur(pixels: i64) {
++    FRAME.with_borrow_mut(|frame| {
++        if let Some(frame) = frame {
++            frame.blurs += 1;
++            frame.blurred_pixels += pixels;
++        }
++    });
++}
++
++pub fn mark(phase: Phase, elements: usize) {
++    FRAME.with_borrow_mut(|frame| {
++        if let Some(frame) = frame {
++            let now = Instant::now();
++            frame.phases[phase as usize] += now - frame.last_mark;
++            frame.last_mark = now;
++            frame.elements = frame.elements.max(elements);
++        }
++    });
++}
++
++pub fn end(animating: bool, refresh_interval: Option<Duration>) {
++    let Some(frame) = FRAME.take() else {
++        return;
++    };
++    let refresh = refresh_interval.unwrap_or(Duration::from_micros(16_667));
++    SUMMARY.with_borrow_mut(|summary| {
++        let opened = *summary.opened.get_or_insert(frame.started);
++        summary.frames += 1;
++        summary.most_elements = summary.most_elements.max(frame.elements);
++        summary.most_blurs = summary.most_blurs.max(frame.blurs);
++        summary.most_blurred_pixels = summary.most_blurred_pixels.max(frame.blurred_pixels);
++        for (index, spent) in frame.phases.iter().enumerate() {
++            summary.sum[index] += *spent;
++            summary.worst[index] = summary.worst[index].max(*spent);
++        }
++
++        let gap = summary
++            .previous_animated_start
++            .map(|previous| frame.started - previous);
++        summary.previous_animated_start = animating.then_some(frame.started);
++        if let Some(gap) = gap
++            && gap > refresh + refresh / 2
++        {
++            summary.late += 1;
++            tracing::info!(
++                gap_ms = ms(gap),
++                build_ms = ms(frame.phases[Phase::Build as usize]),
++                draw_ms = ms(frame.phases[Phase::Draw as usize]),
++                gpu_wait_ms = ms(frame.phases[Phase::GpuWait as usize]),
++                elements = frame.elements,
++                blurs = frame.blurs,
++                blurred_mpx = frame.blurred_pixels as f64 / 1e6,
++                "late animation frame"
++            );
++        }
++
++        if frame.started - opened >= SUMMARY_EVERY {
++            let frames = summary.frames.max(1);
++            let average = |index: usize| ms(summary.sum[index] / frames);
++            tracing::info!(
++                frames = summary.frames,
++                late = summary.late,
++                build_avg_ms = average(Phase::Build as usize),
++                build_max_ms = ms(summary.worst[Phase::Build as usize]),
++                draw_avg_ms = average(Phase::Draw as usize),
++                draw_max_ms = ms(summary.worst[Phase::Draw as usize]),
++                gpu_wait_avg_ms = average(Phase::GpuWait as usize),
++                gpu_wait_max_ms = ms(summary.worst[Phase::GpuWait as usize]),
++                elements = summary.most_elements,
++                blurs = summary.most_blurs,
++                blurred_mpx = summary.most_blurred_pixels as f64 / 1e6,
++                "frame timing"
++            );
++            let previous_animated_start = summary.previous_animated_start;
++            *summary = Summary {
++                previous_animated_start,
++                ..Summary::default()
++            };
++        }
++    });
++}
++
++fn ms(duration: Duration) -> f64 {
++    (duration.as_secs_f64() * 10_000.0).round() / 10.0
++}
+diff --git a/compositor/src/backend/kms/mod.rs b/compositor/src/backend/kms/mod.rs
+index ba5986c..c73d043 100644
+--- a/compositor/src/backend/kms/mod.rs
++++ b/compositor/src/backend/kms/mod.rs
+@@ -15,6 +15,7 @@ pub mod crtc_pool;
+ pub mod deep_color;
+ pub mod device;
+ pub mod feedback;
++pub mod frame_timing;
+ pub mod head;
+ pub mod head_names;
+ pub mod lighting;
+@@ -22,6 +23,7 @@ pub mod present_watch;
+ pub mod props;
+ pub mod reconfigure;
+ pub mod renderer;
++pub mod split_gpu;
+ pub mod surface;
+ pub mod tearing;
+ pub mod vrr;
+@@ -197,9 +199,11 @@ pub fn init(state: &mut State) -> anyhow::Result<()> {
+         .ok_or_else(|| KmsError::NoGpu {
+             seat: seat_name.clone(),
+         })?;
+-    let primary_node = DrmNode::from_path(&primary_path)
++    let boot_gpu = DrmNode::from_path(&primary_path)
+         .with_context(|| format!("not a DRM node: {}", primary_path.display()))?;
+-    let primary_render_node = render_node_for(primary_node);
++    let all_gpus = udev::all_gpus(&seat_name).unwrap_or_default();
++    let (primary_node, primary_render_node) =
++        split_gpu::select_display_and_render(boot_gpu, &all_gpus);
+     tracing::info!(node = %primary_node, render = %primary_render_node, ?api, "primary GPU selected");
+ 
+     state.backend = BackendState::Kms(Box::new(KmsState {
+@@ -406,8 +410,12 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Kms
+ 
+     // Only the primary GPU gets its renderer now: it composites every
+     // output. Another GPU gets one when a head on it lights up.
+-    let render_node = render_node_for(node);
+     let is_primary = node == kms.primary_node;
++    let render_node = if is_primary {
++        kms.primary_render_node
++    } else {
++        render_node_for(node)
++    };
+     let (gbm, renderer_state) = if is_primary {
+         let gbm = renderer::create_renderer(&mut kms.gpu_manager, fd, node, render_node)?;
+         compile_effect_shaders(kms, render_node, &driver);
+diff --git a/compositor/src/backend/kms/split_gpu.rs b/compositor/src/backend/kms/split_gpu.rs
+new file mode 100644
+index 0000000..58d2bd6
+--- /dev/null
++++ b/compositor/src/backend/kms/split_gpu.rs
+@@ -0,0 +1,50 @@
++//! Support for SoCs where the display controller and the GPU are separate DRM
++//! devices (Apple silicon: `apple-drm` drives the panel, the GPU has only a
++//! render node). The compositor scans out on the display device and renders
++//! on the GPU render node.
++
++use std::path::{Path, PathBuf};
++
++use smithay::backend::drm::{DrmNode, NodeType};
++
++/// True when the card node has at least one connector in sysfs, so it can
++/// drive a display.
++pub fn has_connectors(node: DrmNode) -> bool {
++    let card_name = format!("card{}", node.minor());
++    let connector_prefix = format!("{card_name}-");
++    std::fs::read_dir(Path::new("/sys/class/drm").join(&card_name))
++        .map(|entries| {
++            entries.filter_map(Result::ok).any(|entry| {
++                entry
++                    .file_name()
++                    .to_string_lossy()
++                    .starts_with(&connector_prefix)
++            })
++        })
++        .unwrap_or(false)
++}
++
++pub fn own_render_node(node: DrmNode) -> Option<DrmNode> {
++    node.node_with_type(NodeType::Render).and_then(Result::ok)
++}
++
++/// The display node and the render node to use. When the boot GPU cannot
++/// drive a display, a GPU that can becomes the display node, and the boot
++/// GPU keeps rendering if the display device has no render node.
++pub fn select_display_and_render(boot_gpu: DrmNode, all_gpus: &[PathBuf]) -> (DrmNode, DrmNode) {
++    let boot_render_node = own_render_node(boot_gpu).unwrap_or(boot_gpu);
++    if has_connectors(boot_gpu) {
++        return (boot_gpu, boot_render_node);
++    }
++    let display_node = all_gpus
++        .iter()
++        .filter_map(|path| DrmNode::from_path(path).ok())
++        .find(|node| *node != boot_gpu && has_connectors(*node));
++    match display_node {
++        Some(display_node) => {
++            let render_node = own_render_node(display_node).unwrap_or(boot_render_node);
++            (display_node, render_node)
++        }
++        None => (boot_gpu, boot_render_node),
++    }
++}
+diff --git a/compositor/src/backend/kms/surface.rs b/compositor/src/backend/kms/surface.rs
+index 5ebe3bb..55a6080 100644
+--- a/compositor/src/backend/kms/surface.rs
++++ b/compositor/src/backend/kms/surface.rs
+@@ -23,6 +23,7 @@
+ //! frame callbacks flowing without submitting identical buffers. Idle outputs
+ //! park in `Idle` and cost nothing.
+ 
++use super::frame_timing::{self, Phase};
+ use std::time::Duration;
+ 
+ use anyhow::Context as _;
+@@ -592,6 +593,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
+         return released;
+     }
+     surface.present_watch.rendering(&surface.output);
++    frame_timing::begin();
+ 
+     // Animate to the instant this frame will *reach the screen*, not to
+     // "now": springs get sampled at display time, which is what keeps motion
+@@ -687,6 +689,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
+         || OutputDamageTracker::from_output(&surface.output),
+         &elements,
+     );
++    frame_timing::mark(Phase::Build, elements.len());
+ 
+     let mut submitted = false;
+     // A fullscreen client's buffer may be in a format the swapchain is not;
+@@ -695,10 +698,11 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
+         true => FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
+         false => FrameFlags::DEFAULT,
+     };
+-    match surface
++    let rendered = surface
+         .compositor
+-        .render_frame(&mut renderer, &elements, CLEAR_COLOR, flags)
+-    {
++        .render_frame(&mut renderer, &elements, CLEAR_COLOR, flags);
++    frame_timing::mark(Phase::Draw, elements.len());
++    match rendered {
+         Ok(result) => {
+             present::track_primary_scanout(shell, &surface.output, &input.cursor, &result.states);
+             if shell.is_locked() {
+@@ -722,6 +726,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
+                     tracing::warn!(?err, "failed to wait for frame completion");
+                 }
+             }
++            frame_timing::mark(Phase::GpuWait, elements.len());
+ 
+             if !result.is_empty {
+                 let feedback =
+@@ -784,6 +789,7 @@ fn render_surface(state: &mut State, node: DrmNode, crtc: crtc::Handle) -> Relea
+         }
+     }
+ 
++    frame_timing::end(animating, surface.frame_clock.refresh_interval());
+     let now = common.start_time.elapsed();
+     present::send_frame_callbacks(shell, &surface.output, &input.cursor, now);
+     present::signal_fifo_barriers(shell, &surface.output, &input.cursor, &mut released);
+diff --git a/compositor/src/input/decoration.rs b/compositor/src/input/decoration.rs
+index 37f31ff..353ae21 100644
+--- a/compositor/src/input/decoration.rs
++++ b/compositor/src/input/decoration.rs
+@@ -198,7 +198,8 @@ impl State {
+                 }
+             }
+             Control::Maximize => {
+-                self.shell.toggle_state_of(id, WindowState::Maximized);
++                let state = self.shell.green_button_state(id);
++                self.shell.toggle_state_of(id, state);
+             }
+             Control::Minimize => {
+                 self.minimize_window(id);
+diff --git a/compositor/src/input/keyboard/xkb.rs b/compositor/src/input/keyboard/xkb.rs
+index f071337..6f316a1 100644
+--- a/compositor/src/input/keyboard/xkb.rs
++++ b/compositor/src/input/keyboard/xkb.rs
+@@ -1,30 +1,53 @@
+ //! The keymap options that the user's input settings select.
+ 
++use crownos_config::schema::input::Input;
+ use smithay::input::keyboard::XkbConfig;
+ 
+ const SWAP_CAPS_AND_ESC_OPTION: &str = "caps:swapescape";
++/// Both sides: the left Super and Control keys, and the right ones.
++const SWAP_CTRL_AND_SUPER_OPTIONS: [&str; 2] = ["ctrl:swap_lwin_lctl", "ctrl:swap_rwin_rctl"];
+ 
+-/// The swap lives in the keymap, not in a keycode rewrite: the keymap that
+-/// clients receive then agrees with the key events, and the Caps Lock LED
+-/// follows the key that locks.
+-pub fn xkb_config(swap_caps_and_esc: bool) -> XkbConfig<'static> {
++/// The swaps live in the keymap, not in a keycode rewrite: the keymap that
++/// clients receive then agrees with the key events, the Caps Lock LED follows
++/// the key that locks, and the desktop's shortcuts follow the swapped keys.
++pub fn xkb_config(input: &Input) -> XkbConfig<'static> {
++    let options = xkb_options(input.swap_caps_and_esc, input.swap_ctrl_and_super);
+     XkbConfig {
+-        options: swap_caps_and_esc.then(|| SWAP_CAPS_AND_ESC_OPTION.to_owned()),
++        options: (!options.is_empty()).then(|| options.join(",")),
+         ..Default::default()
+     }
+ }
+ 
++fn xkb_options(swap_caps_and_esc: bool, swap_ctrl_and_super: bool) -> Vec<&'static str> {
++    let mut options = Vec::new();
++    if swap_caps_and_esc {
++        options.push(SWAP_CAPS_AND_ESC_OPTION);
++    }
++    if swap_ctrl_and_super {
++        options.extend(SWAP_CTRL_AND_SUPER_OPTIONS);
++    }
++    options
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn the_swap_selects_the_swapescape_option() {
+-        assert_eq!(xkb_config(true).options.as_deref(), Some("caps:swapescape"));
++    fn each_swap_selects_its_options() {
++        assert_eq!(xkb_options(true, false), ["caps:swapescape"]);
++        assert_eq!(
++            xkb_options(true, true),
++            [
++                "caps:swapescape",
++                "ctrl:swap_lwin_lctl",
++                "ctrl:swap_rwin_rctl"
++            ]
++        );
+     }
+ 
+     #[test]
+     fn no_swap_selects_no_option() {
+-        assert_eq!(xkb_config(false).options, None);
++        assert!(xkb_options(false, false).is_empty());
+     }
+ }
+diff --git a/compositor/src/input/shortcuts/action.rs b/compositor/src/input/shortcuts/action.rs
+index 56e4ef3..804833a 100644
+--- a/compositor/src/input/shortcuts/action.rs
++++ b/compositor/src/input/shortcuts/action.rs
+@@ -39,8 +39,11 @@ impl FromStr for WorkspaceRef {
+     type Err = ParseActionError;
+ 
+     fn from_str(s: &str) -> Result<Self, Self::Err> {
+-        if s == "prev" || s == "previous" {
+-            return Ok(Self::Previous);
++        match s {
++            "prev" | "previous" => return Ok(Self::Previous),
++            "next" => return Ok(Self::Cycle(1)),
++            "back" => return Ok(Self::Cycle(-1)),
++            _ => {}
+         }
+         // A leading sign means relative, a bare number absolute.
+         if let Some(rest) = s.strip_prefix(['+', '-']) {
+@@ -383,6 +386,14 @@ mod tests {
+             parse("workspace prev"),
+             Action::Workspace(WorkspaceRef::Previous)
+         );
++        assert_eq!(
++            parse("workspace next"),
++            Action::Workspace(WorkspaceRef::Cycle(1))
++        );
++        assert_eq!(
++            parse("workspace back"),
++            Action::Workspace(WorkspaceRef::Cycle(-1))
++        );
+     }
+ 
+     #[test]
+diff --git a/compositor/src/input/shortcuts/defaults.rs b/compositor/src/input/shortcuts/defaults.rs
+index 07f5682..809ee6b 100644
+--- a/compositor/src/input/shortcuts/defaults.rs
++++ b/compositor/src/input/shortcuts/defaults.rs
+@@ -137,12 +137,12 @@ pub fn bindings() -> impl Iterator<Item = (Keybind, Action)> {
+         (
+             SUPER,
+             KeyCode::Tab,
+-            Action::Workspace(WorkspaceRef::Relative(1)),
++            Action::Workspace(WorkspaceRef::Cycle(1)),
+         ),
+         (
+             SUPER_SHIFT,
+             KeyCode::Tab,
+-            Action::Workspace(WorkspaceRef::Relative(-1)),
++            Action::Workspace(WorkspaceRef::Cycle(-1)),
+         ),
+         (SUPER, KeyCode::V, Action::ToggleFloating),
+         (SUPER, KeyCode::F, Action::ToggleFullscreen),
+diff --git a/compositor/src/input/trackpad/mod.rs b/compositor/src/input/trackpad/mod.rs
+index 39f446c..faef419 100644
+--- a/compositor/src/input/trackpad/mod.rs
++++ b/compositor/src/input/trackpad/mod.rs
+@@ -45,8 +45,8 @@ use crate::{
+     state::State,
+ };
+ 
+-/// The finger count that drives the workspace viewport directly.
+-const SWITCH_FINGERS: Fingers = Fingers::Three;
++/// The finger counts that drive the workspace viewport directly.
++const SWITCH_FINGERS: [Fingers; 2] = [Fingers::Three, Fingers::Four];
+ 
+ /// Unaccelerated units of finger travel that slide the viewport one workspace:
+ /// roughly five centimetres, at libinput's 1000 dpi normalization. Fixed, so a
+@@ -97,7 +97,7 @@ impl State {
+             return;
+         };
+ 
+-        if update.fingers != SWITCH_FINGERS {
++        if !SWITCH_FINGERS.contains(&update.fingers) {
+             return;
+         }
+ 
+diff --git a/compositor/src/lib.rs b/compositor/src/lib.rs
+index 390c34d..0b939c4 100644
+--- a/compositor/src/lib.rs
++++ b/compositor/src/lib.rs
+@@ -7,6 +7,7 @@ mod input;
+ mod layout;
+ mod logging;
+ mod menu;
++mod realtime;
+ mod rendering;
+ mod shaders;
+ mod shell;
+@@ -52,6 +53,9 @@ pub fn run() -> anyhow::Result<Exit> {
+     state.start_session_apps();
+     state.start_control_service();
+ 
++    // Last, so the helper threads started above keep normal priority.
++    realtime::raise_main_thread();
++
+     event_loop
+         .run(None, &mut state, |state| {
+             state.shell.refresh();
+diff --git a/compositor/src/realtime.rs b/compositor/src/realtime.rs
+new file mode 100644
+index 0000000..4b86d7a
+--- /dev/null
++++ b/compositor/src/realtime.rs
+@@ -0,0 +1,58 @@
++//! Lets the compositor's main thread get onto a CPU the moment it wakes.
++//!
++//! The main thread only needs about a millisecond of CPU per frame. At normal
++//! priority, though, it can wait 3–5 ms behind the GPU driver's high-priority
++//! kworkers and background work, and then the frame misses vblank and shows
++//! up as a small, random stutter. A low SCHED_RR priority puts it first in
++//! line, as KWin and Mutter do. This needs CAP_SYS_NICE, given with
++//! `setcap cap_sys_nice+ep /usr/bin/compositor`. Without it the compositor
++//! stays at normal priority and says so in the log.
++
++/// Low on purpose: above every normal task, below audio (PipeWire asks for
++/// 20 and up) and kernel threads that need to stay responsive.
++const PRIORITY: libc::c_int = 2;
++
++/// A backstop against a runaway loop: a thread at real-time priority that has
++/// used this much CPU without blocking gets SIGXCPU, so the session ends
++/// instead of the desktop freezing. A busy frame comes nowhere near it.
++const RTTIME_SOFT_US: libc::rlim_t = 2_000_000;
++const RTTIME_HARD_US: libc::rlim_t = 3_000_000;
++
++/// Call on the main thread once every helper thread has started.
++/// `SCHED_RESET_ON_FORK` means threads started later and the apps the session
++/// launches do not inherit the real-time priority.
++pub fn raise_main_thread() {
++    if std::env::var_os("CROWN_NO_REALTIME").is_some() {
++        tracing::info!("real-time scheduling turned off by CROWN_NO_REALTIME");
++        return;
++    }
++    let limit = libc::rlimit {
++        rlim_cur: RTTIME_SOFT_US,
++        rlim_max: RTTIME_HARD_US,
++    };
++    // Safety: plain syscalls on this thread with valid, initialised arguments.
++    unsafe {
++        if libc::setrlimit(libc::RLIMIT_RTTIME, &limit) != 0 {
++            tracing::warn!(
++                err = %std::io::Error::last_os_error(),
++                "cannot cap real-time CPU time, staying at normal priority"
++            );
++            return;
++        }
++        let param = libc::sched_param {
++            sched_priority: PRIORITY,
++        };
++        if libc::sched_setscheduler(0, libc::SCHED_RR | libc::SCHED_RESET_ON_FORK, &param) != 0 {
++            tracing::warn!(
++                err = %std::io::Error::last_os_error(),
++                "cannot raise the main thread to real-time priority; frames may wait behind \
++                 other work (grant it with: setcap cap_sys_nice+ep on the compositor binary)"
++            );
++            return;
++        }
++    }
++    tracing::info!(
++        priority = PRIORITY,
++        "main thread runs at real-time priority (SCHED_RR)"
++    );
++}
+diff --git a/compositor/src/rendering/blur/backdrop.rs b/compositor/src/rendering/blur/backdrop.rs
+index 4c175f5..198eca7 100644
+--- a/compositor/src/rendering/blur/backdrop.rs
++++ b/compositor/src/rendering/blur/backdrop.rs
+@@ -21,7 +21,7 @@ use crate::{
+             cache::BlurSession,
+             content::ContentDamage,
+             lifted::{GlassHandoff, LiftedGlass},
+-            scene::{BlurScene, grow},
++            scene::{BlurScene, PassKey, grow},
+             stack::GlassStack,
+         },
+         decorate::Backdrop,
+@@ -300,17 +300,39 @@ impl BlurBackdrop {
+                     .intersection(frame)
+             })
+             .collect();
+-        // Each damaged rectangle and the reach of the taps around it, kept
++        if dirty.is_empty() {
++            return None;
++        }
++        let offset = self.config.offset.max(0.0);
++        let key = PassKey {
++            passes: self.config.passes,
++            offset_bits: offset.to_bits(),
++        };
++        // The base glass blurs again only what is stale: the parts other glass
++        // passed over since, and what changed behind it. Everything else of
++        // the top level still holds its blur of the same scene.
++        let base = self.content.is_base(&self.id).then_some(&self.id);
++        let stale = match (base, self.content.changed_beneath()) {
++            (Some(id), Some(changed)) => {
++                let changed: Vec<_> = changed
++                    .iter()
++                    .filter_map(|rect| space.rect(grow(*rect, radius)).intersection(frame))
++                    .collect();
++                self.scene.base_stale(id, key, &dirty, &changed)
++            }
++            _ => dirty.clone(),
++        };
++        // Each stale rectangle and the reach of the taps around it, kept
+         // apart where they are apart: a bounding box would fill in the hole a
+         // piece of glass above leaves in this one, and blur it twice.
+         let footprint = region::coalesce(
+-            dirty
++            stale
+                 .iter()
+                 .filter_map(|rect| grow(*rect, radius).intersection(frame)),
+         );
+         let refresh = self
+             .scene
+-            .refresh(&dirty, &footprint, |rect| space.rect(rect));
++            .refresh(&stale, &footprint, |rect| space.rect(rect));
+         // From here on these rectangles are glass, whether or not the frame
+         // repaints any of them, so nothing drawn after may blur these pixels
+         // back out of the framebuffer. Not the ones given up to the glass in
+@@ -321,59 +343,74 @@ impl BlurBackdrop {
+                 .filter_map(|rect| space.rect(rect).intersection(frame)),
+         );
+ 
+-        if footprint.is_empty() {
+-            return None;
++        let blur = !footprint.is_empty();
++        tracing::debug!(
++            target: "blur_reuse",
++            base = base.is_some(),
++            dirty_px = dirty.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
++            stale_px = stale.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(),
++            "backdrop"
++        );
++        if blur {
++            crate::backend::kms::frame_timing::count_blur(
++                footprint
++                    .iter()
++                    .map(|rect| i64::from(rect.size.w) * i64::from(rect.size.h))
++                    .sum(),
++            );
++            self.scene.record_pass(base, key, &stale, &footprint);
+         }
+-        let offset = self.config.offset.max(0.0);
+ 
+-        unsafe {
+-            gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, previous as ffi::types::GLuint);
+-            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, self.shaders.framebuffer);
+-            gl.FramebufferTexture2D(
+-                ffi::DRAW_FRAMEBUFFER,
+-                ffi::COLOR_ATTACHMENT0,
+-                ffi::TEXTURE_2D,
+-                self.scene.scene.tex_id(),
+-                0,
+-            );
+-            gl.Disable(ffi::SCISSOR_TEST);
+-            for rect in &refresh {
+-                let (x, y, w, h) = (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
+-                gl.BlitFramebuffer(
+-                    x,
+-                    y,
+-                    x + w,
+-                    y + h,
+-                    x,
+-                    y,
+-                    x + w,
+-                    y + h,
+-                    ffi::COLOR_BUFFER_BIT,
+-                    ffi::NEAREST,
++        if blur {
++            unsafe {
++                gl.BindFramebuffer(ffi::READ_FRAMEBUFFER, previous as ffi::types::GLuint);
++                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, self.shaders.framebuffer);
++                gl.FramebufferTexture2D(
++                    ffi::DRAW_FRAMEBUFFER,
++                    ffi::COLOR_ATTACHMENT0,
++                    ffi::TEXTURE_2D,
++                    self.scene.scene.tex_id(),
++                    0,
+                 );
++                gl.Disable(ffi::SCISSOR_TEST);
++                for rect in &refresh {
++                    let (x, y, w, h) = (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
++                    gl.BlitFramebuffer(
++                        x,
++                        y,
++                        x + w,
++                        y + h,
++                        x,
++                        y,
++                        x + w,
++                        y + h,
++                        ffi::COLOR_BUFFER_BIT,
++                        ffi::NEAREST,
++                    );
++                }
++
++                gl.BindFramebuffer(ffi::FRAMEBUFFER, self.shaders.framebuffer);
++                gl.Enable(ffi::SCISSOR_TEST);
++                gl.Disable(ffi::BLEND);
++
++                let (down, up) = (&self.shaders.down, &self.shaders.up);
++                let mut source = &self.scene.scene;
++                for (index, level) in levels.iter().enumerate() {
++                    pass(gl, down, source, level, &footprint, index, offset);
++                    source = level;
++                }
++                for index in (0..levels.len().saturating_sub(1)).rev() {
++                    let source = &levels[index + 1];
++                    let level = &levels[index];
++                    pass(gl, up, source, level, &footprint, index, offset);
++                }
++
++                gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as ffi::types::GLuint);
++                gl.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++                gl.Scissor(viewport[0], viewport[1], viewport[2], viewport[3]);
++                gl.Enable(ffi::BLEND);
++                gl.BindTexture(ffi::TEXTURE_2D, 0);
+             }
+-
+-            gl.BindFramebuffer(ffi::FRAMEBUFFER, self.shaders.framebuffer);
+-            gl.Enable(ffi::SCISSOR_TEST);
+-            gl.Disable(ffi::BLEND);
+-
+-            let (down, up) = (&self.shaders.down, &self.shaders.up);
+-            let mut source = &self.scene.scene;
+-            for (index, level) in levels.iter().enumerate() {
+-                pass(gl, down, source, level, &footprint, index, offset);
+-                source = level;
+-            }
+-            for index in (0..levels.len().saturating_sub(1)).rev() {
+-                let source = &levels[index + 1];
+-                let level = &levels[index];
+-                pass(gl, up, source, level, &footprint, index, offset);
+-            }
+-
+-            gl.BindFramebuffer(ffi::FRAMEBUFFER, previous as ffi::types::GLuint);
+-            gl.Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+-            gl.Scissor(viewport[0], viewport[1], viewport[2], viewport[3]);
+-            gl.Enable(ffi::BLEND);
+-            gl.BindTexture(ffi::TEXTURE_2D, 0);
+         }
+ 
+         // This draw is the pyramid's last upsample, so it reads the tap
+@@ -515,7 +552,10 @@ impl Element for BlurBackdrop {
+         if commit != Some(self.commit) {
+             return whole();
+         }
+-        match self.content.changed_near(self.geometry, self.reach()) {
++        match self
++            .content
++            .changed_near(&self.id, self.geometry, self.reach())
++        {
+             Some(bands) => DamageSet::from_slice(&bands),
+             None => whole(),
+         }
+diff --git a/compositor/src/rendering/blur/content.rs b/compositor/src/rendering/blur/content.rs
+index 4124a61..39bec6b 100644
+--- a/compositor/src/rendering/blur/content.rs
++++ b/compositor/src/rendering/blur/content.rs
+@@ -28,6 +28,14 @@ struct State {
+     /// `None` until observed: a frame nobody observed treats every pixel as
+     /// changed, which is always safe.
+     changed: Option<Vec<Rectangle<i32, Physical>>>,
++    /// A second tracker over only what lies behind the rearmost glass.
++    beneath_tracker: Option<OutputDamageTracker>,
++    /// The rearmost glass of the frame: nothing but content is behind it.
++    base: Option<Id>,
++    /// What changed behind the base glass. Windows that move in front of it
++    /// do not count, so the overview's frosted wallpaper need not blur again
++    /// on each frame of a swipe.
++    beneath: Option<Vec<Rectangle<i32, Physical>>>,
+ }
+ 
+ /// A shared handle; cloning is cheap and every clone sees the same frame.
+@@ -39,6 +47,8 @@ impl ContentDamage {
+         let mut state = self.0.borrow_mut();
+         state.glass.clear();
+         state.changed = None;
++        state.base = None;
++        state.beneath = None;
+     }
+ 
+     pub(super) fn add_glass(&self, id: &Id) {
+@@ -47,11 +57,7 @@ impl ContentDamage {
+ 
+     /// Runs the content tracker over this frame's elements, once they are
+     /// built and before they are drawn. A frame with no glass skips it.
+-    pub fn observe<E: Element>(
+-        &self,
+-        tracker: impl FnOnce() -> OutputDamageTracker,
+-        elements: &[E],
+-    ) {
++    pub fn observe<E: Element>(&self, tracker: impl Fn() -> OutputDamageTracker, elements: &[E]) {
+         let mut state = self.0.borrow_mut();
+         if state.glass.is_empty() {
+             return;
+@@ -60,27 +66,54 @@ impl ContentDamage {
+             tracker: slot,
+             glass,
+             changed,
++            beneath_tracker,
++            base,
++            beneath,
+         } = &mut *state;
+         let content: Vec<&E> = elements
+             .iter()
+             .filter(|element| !glass.contains(element.id()))
+             .collect();
+-        let tracker = slot.get_or_insert_with(tracker);
+-        *changed = tracker
+-            .damage_output(1, &content)
+-            .ok()
+-            .map(|(damage, _)| damage.cloned().unwrap_or_default());
++        *changed = damage(slot.get_or_insert_with(&tracker), &content);
++
++        // Elements run front to back, so everything after the last glass is
++        // behind all of it.
++        let Some(rearmost) = elements
++            .iter()
++            .rposition(|element| glass.contains(element.id()))
++        else {
++            return;
++        };
++        let behind: Vec<&E> = elements[rearmost + 1..].iter().collect();
++        *beneath = damage(beneath_tracker.get_or_insert_with(&tracker), &behind);
++        *base = Some(elements[rearmost].id().clone());
++    }
++
++    /// Whether `id` is the rearmost glass of this frame.
++    pub(super) fn is_base(&self, id: &Id) -> bool {
++        self.0.borrow().base.as_ref() == Some(id)
++    }
++
++    /// What changed behind the base glass this frame, output-local. `None`
++    /// when that was not observed.
++    pub(super) fn changed_beneath(&self) -> Option<Vec<Rectangle<i32, Physical>>> {
++        self.0.borrow().beneath.clone()
+     }
+ 
+     /// Where a change within `reach` of `geometry` lands on it, relative to
+     /// `geometry`. `None` when the frame was never observed.
+     pub(super) fn changed_near(
+         &self,
++        id: &Id,
+         geometry: Rectangle<i32, Physical>,
+         reach: i32,
+     ) -> Option<Vec<Rectangle<i32, Physical>>> {
+         let state = self.0.borrow();
+-        let changed = state.changed.as_ref()?;
++        let changed = if state.base.as_ref() == Some(id) {
++            state.beneath.as_ref()?
++        } else {
++            state.changed.as_ref()?
++        };
+         Some(
+             changed
+                 .iter()
+@@ -90,3 +123,13 @@ impl ContentDamage {
+         )
+     }
+ }
++
++fn damage<E: Element>(
++    tracker: &mut OutputDamageTracker,
++    elements: &[&E],
++) -> Option<Vec<Rectangle<i32, Physical>>> {
++    tracker
++        .damage_output(1, elements)
++        .ok()
++        .map(|(damage, _)| damage.cloned().unwrap_or_default())
++}
+diff --git a/compositor/src/rendering/blur/scene.rs b/compositor/src/rendering/blur/scene.rs
+index 9c273fc..5490ef8 100644
+--- a/compositor/src/rendering/blur/scene.rs
++++ b/compositor/src/rendering/blur/scene.rs
+@@ -20,6 +20,7 @@ use smithay::{
+         allocator::Fourcc,
+         renderer::{
+             Offscreen, Texture as _,
++            element::Id,
+             gles::{GlesError, GlesRenderer, GlesTexture},
+         },
+     },
+@@ -36,8 +37,34 @@ pub struct BlurScene {
+     pub(super) scene: GlesTexture,
+     pub(super) levels: Vec<GlesTexture>,
+     glass: RefCell<Glass>,
++    base: RefCell<BaseRecord>,
+ }
+ 
++/// The pyramid passes that change the blur: their depth and tap spread.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) struct PassKey {
++    pub passes: u8,
++    pub offset_bits: u32,
++}
++
++/// Where the top level still holds the base glass's finished blur. The base
++/// glass is drawn first, so other glass passes over the pyramid after it and
++/// take their footprint out of this region.
++#[derive(Debug, Default)]
++struct BaseRecord(Option<BaseBlur>);
++
++#[derive(Debug)]
++struct BaseBlur {
++    id: Id,
++    key: PassKey,
++    /// Framebuffer pixels, disjoint.
++    valid: Vec<Rectangle<i32, Physical>>,
++}
++
++/// Past this many pieces the valid region is cut back to the latest one. It
++/// only ever shrinks, so the blur is never reused where it is stale.
++const MAX_VALID_PIECES: usize = 128;
++
+ /// Where the frame holds glass rather than scene.
+ #[derive(Debug, Default)]
+ struct Glass {
+@@ -73,6 +100,7 @@ impl BlurScene {
+             scene,
+             levels,
+             glass: RefCell::default(),
++            base: RefCell::default(),
+         })
+     }
+ 
+@@ -112,6 +140,30 @@ impl BlurScene {
+         glass.refresh(damage, footprint, &standing)
+     }
+ 
++    /// See [`BaseRecord::stale`].
++    pub(super) fn base_stale(
++        &self,
++        id: &Id,
++        key: PassKey,
++        dirty: &[Rectangle<i32, Physical>],
++        changed: &[Rectangle<i32, Physical>],
++    ) -> Vec<Rectangle<i32, Physical>> {
++        self.base.borrow().stale(id, key, dirty, changed)
++    }
++
++    /// See [`BaseRecord::record`].
++    pub(super) fn record_pass(
++        &self,
++        base_id: Option<&Id>,
++        key: PassKey,
++        dirty: &[Rectangle<i32, Physical>],
++        footprint: &[Rectangle<i32, Physical>],
++    ) {
++        self.base
++            .borrow_mut()
++            .record(base_id, key, dirty, footprint);
++    }
++
+     /// Records that `rects` now hold glass. Called whether or not the backdrop
+     /// redrew anything: where it did not, the frame is still showing the glass
+     /// it drew last time.
+@@ -120,6 +172,73 @@ impl BlurScene {
+     }
+ }
+ 
++impl BaseRecord {
++    /// What of `dirty` the base glass `id` must blur again before it draws:
++    /// all of it the first time or after `key` changed, otherwise the parts
++    /// it did not blur with `key` before and those within the blur's reach of
++    /// a change behind it (`changed`, already grown by that reach).
++    fn stale(
++        &self,
++        id: &Id,
++        key: PassKey,
++        dirty: &[Rectangle<i32, Physical>],
++        changed: &[Rectangle<i32, Physical>],
++    ) -> Vec<Rectangle<i32, Physical>> {
++        let Some(base) = self
++            .0
++            .as_ref()
++            .filter(|base| &base.id == id && base.key == key)
++        else {
++            tracing::debug!(target: "blur_reuse", ?id, ?key, previous = ?self.0.as_ref().map(|b| (&b.id, b.key)), "base miss");
++            return dirty.to_vec();
++        };
++        let mut stale = region::subtract(dirty.iter().copied(), base.valid.iter().copied());
++        stale.extend(region::intersect(dirty, changed.iter().copied()));
++        stale
++    }
++
++    /// Records a pyramid run. The base glass's run makes `blurred` valid; any
++    /// other glass's run overwrites the levels over its `footprint`.
++    fn record(
++        &mut self,
++        base_id: Option<&Id>,
++        key: PassKey,
++        blurred: &[Rectangle<i32, Physical>],
++        footprint: &[Rectangle<i32, Physical>],
++    ) {
++        let Some(id) = base_id else {
++            tracing::debug!(target: "blur_reuse", footprint_px = footprint.iter().map(|r| i64::from(r.size.w) * i64::from(r.size.h)).sum::<i64>(), "foreign pass");
++            if let Some(base) = self.0.as_mut() {
++                base.valid =
++                    region::subtract(base.valid.iter().copied(), footprint.iter().copied());
++            }
++            return;
++        };
++        match self
++            .0
++            .as_mut()
++            .filter(|base| &base.id == id && base.key == key)
++        {
++            Some(base) => {
++                let mut valid =
++                    region::subtract(base.valid.iter().copied(), blurred.iter().copied());
++                valid.extend_from_slice(blurred);
++                if valid.len() > MAX_VALID_PIECES {
++                    valid = blurred.to_vec();
++                }
++                base.valid = valid;
++            }
++            None => {
++                self.0 = Some(BaseBlur {
++                    id: id.clone(),
++                    key,
++                    valid: blurred.to_vec(),
++                });
++            }
++        }
++    }
++}
++
+ impl Glass {
+     /// The damage itself, minus the glass this frame has already drawn: a
+     /// backdrop over another one lifts the scene the lower one blurred, not the
+@@ -158,6 +277,63 @@ pub(super) fn grow(rect: Rectangle<i32, Physical>, margin: i32) -> Rectangle<i32
+ mod tests {
+     use super::*;
+ 
++    const KEY: PassKey = PassKey {
++        passes: 4,
++        offset_bits: 0,
++    };
++
++    fn area(rects: &[Rectangle<i32, Physical>]) -> i32 {
++        points(rects).len() as i32
++    }
++
++    #[test]
++    fn the_base_blur_is_reused_only_where_it_was_computed() {
++        let id = Id::new();
++        let mut record = BaseRecord::default();
++        let first = [rect(0, 0, 10, 10)];
++        assert_eq!(record.stale(&id, KEY, &first, &[]), first);
++
++        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
++        assert!(
++            record
++                .stale(&id, KEY, &[rect(10, 10, 20, 20)], &[])
++                .is_empty()
++        );
++        let partly = record.stale(&id, KEY, &[rect(90, 90, 20, 20)], &[]);
++        assert_eq!(area(&partly), 20 * 20 - 10 * 10);
++    }
++
++    #[test]
++    fn a_change_beneath_or_new_settings_force_a_new_blur() {
++        let id = Id::new();
++        let mut record = BaseRecord::default();
++        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
++        let dirty = [rect(10, 10, 20, 20)];
++        assert_eq!(
++            area(&record.stale(&id, KEY, &dirty, &[rect(25, 25, 50, 50)])),
++            25
++        );
++        let deeper = PassKey { passes: 5, ..KEY };
++        assert_eq!(record.stale(&id, deeper, &dirty, &[]), dirty);
++        assert_eq!(record.stale(&Id::new(), KEY, &dirty, &[]), dirty);
++    }
++
++    #[test]
++    fn other_glass_takes_its_footprint_out_of_the_base_blur() {
++        let id = Id::new();
++        let mut record = BaseRecord::default();
++        record.record(Some(&id), KEY, &[rect(0, 0, 100, 100)], &[]);
++        record.record(None, KEY, &[], &[rect(40, 40, 20, 20)]);
++        let stale = record.stale(&id, KEY, &[rect(0, 0, 100, 100)], &[]);
++        assert_eq!(area(&stale), 20 * 20);
++        record.record(Some(&id), KEY, &stale, &[]);
++        assert!(
++            record
++                .stale(&id, KEY, &[rect(0, 0, 100, 100)], &[])
++                .is_empty()
++        );
++    }
++
+     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+         Rectangle::new((x, y).into(), (w, h).into())
+     }
+diff --git a/compositor/src/rendering/frame.rs b/compositor/src/rendering/frame.rs
+index fa16e5f..ede084f 100644
+--- a/compositor/src/rendering/frame.rs
++++ b/compositor/src/rendering/frame.rs
+@@ -210,7 +210,7 @@ impl<'a> Frame<'a> {
+                     },
+                 )
+             }),
+-            Backing::Bare => None,
++            Backing::Bare | Backing::Frosted => None,
+         };
+ 
+         let (geometry, palette) = match glass {
+diff --git a/compositor/src/rendering/overview/thumbnail.rs b/compositor/src/rendering/overview/thumbnail.rs
+index 67a3a0f..90ffae4 100644
+--- a/compositor/src/rendering/overview/thumbnail.rs
++++ b/compositor/src/rendering/overview/thumbnail.rs
+@@ -16,6 +16,9 @@ use crate::{
+     shell::monitor::Monitor,
+ };
+ 
++/// The overview progress from which the backdrop alone is behind the grid.
++const FULLY_OPEN: f64 = 0.999;
++
+ impl<R, D> Painter<'_, '_, R, D>
+ where
+     R: Renderer + ImportAll + ImportMem,
+@@ -49,6 +52,13 @@ where
+     pub(super) fn grid(&mut self, monitor: &Monitor) {
+         let space = monitor.spacecontrol();
+         let progress = space.overview().progress();
++        // Open all the way, every window stands on the frosted backdrop only.
++        // On the way in or out the desktop behind them is still sharp.
++        let backing = if progress >= FULLY_OPEN {
++            Backing::Frosted
++        } else {
++            Backing::Glass
++        };
+         let carried = space.carrying().map(|(slot, _)| slot);
+         let stride = monitor.page_stride();
+ 
+@@ -79,7 +89,7 @@ where
+                     rect: Rectangle::new(rect.loc + offset, rect.size),
+                     clip: None,
+                     alpha: tile.render_alpha(),
+-                    backing: Backing::Glass,
++                    backing,
+                     radius: None,
+                 });
+             }
+diff --git a/compositor/src/rendering/painter/thumbnail.rs b/compositor/src/rendering/painter/thumbnail.rs
+index e29fac4..6756cff 100644
+--- a/compositor/src/rendering/painter/thumbnail.rs
++++ b/compositor/src/rendering/painter/thumbnail.rs
+@@ -36,6 +36,10 @@ pub(in crate::rendering) enum Backing {
+     /// window is usually in the grid too, and its glass drawn twice would be
+     /// one identity in two places on one frame.
+     Bare,
++    /// The overview's frosted backdrop, which is blur already: blurring it
++    /// again looks the same and costs a pyramid for each window, so the frame
++    /// gets its own tint and no glass. Keeps the grid's identities.
++    Frosted,
+ }
+ 
+ pub(in crate::rendering) struct Thumbnail<'a> {
+@@ -91,7 +95,7 @@ where
+         let frame = (inset > 0).then(|| Frame {
+             tile,
+             ids: match thumb.backing {
+-                Backing::Glass => tile.decoration_ids(),
++                Backing::Glass | Backing::Frosted => tile.decoration_ids(),
+                 Backing::Bare => tile.preview_decoration_ids(),
+             },
+             rect: shape,
+diff --git a/compositor/src/rendering/warp/canvas.rs b/compositor/src/rendering/warp/canvas.rs
+index c110820..04a3202 100644
+--- a/compositor/src/rendering/warp/canvas.rs
++++ b/compositor/src/rendering/warp/canvas.rs
+@@ -6,10 +6,10 @@ use smithay::{
+     backend::{
+         allocator::Fourcc,
+         renderer::{
+-            Bind, Offscreen, Texture,
++            Bind, Frame, Offscreen, Renderer, Texture,
+             damage::OutputDamageTracker,
+             element::{Id, Kind, RenderElement},
+-            gles::{GlesRenderer, GlesTexture, ffi},
++            gles::{GlesRenderer, GlesTexture},
+             utils::CommitCounter,
+         },
+     },
+@@ -32,6 +32,9 @@ use crate::{
+ /// bends are then filtered against it instead of cut off hard.
+ const PAD: i32 = 2;
+ const TRANSPARENT: [f32; 4] = [0.0; 4];
++/// Copies of the canvas, each half the size of the one before, that a blur reads instead of
++/// mipmaps: the GPU draws them, where some drivers build mipmaps on the CPU.
++pub const BLUR_LEVELS: usize = 6;
+ 
+ /// One output's canvases, kept only while a warp draws from them, and the
+ /// launcher icons its morphs carry.
+@@ -48,12 +51,22 @@ struct Canvas {
+     commit: CommitCounter,
+     painted: bool,
+     used: bool,
++    /// What the texture shows: each element drawn into it and the commit it was at.
++    drawn_from: Option<ContentKey>,
++    /// The half-size copies, smallest last; made again with the texture.
++    levels: Vec<GlesTexture>,
+ }
+ 
++/// The elements a canvas was painted from, each at its commit. The same key twice means the
++/// window looks the same, and the texture and its mipmaps can be kept.
++type ContentKey = Vec<(Id, CommitCounter)>;
++
+ /// A canvas ready to draw from this frame.
+ #[derive(Debug, Clone)]
+ pub struct Painted {
+     pub texture: GlesTexture,
++    /// The texture halved again and again: [`BLUR_LEVELS`] copies, smallest last.
++    pub levels: Vec<GlesTexture>,
+     pub id: Id,
+     pub commit: CommitCounter,
+     /// Where the canvas covers the window at rest, padding included:
+@@ -85,7 +98,15 @@ impl WarpCanvases {
+ 
+         let canvas = self.sized(gles, request.tile.id(), buffer)?;
+         if matches!(request.content, Content::Live) || !canvas.painted {
+-            render_window(gles, &mut canvas.texture, request, size, animated.loc)?;
++            render_window(
++                gles,
++                &mut canvas.texture,
++                &mut canvas.drawn_from,
++                &mut canvas.levels,
++                request,
++                size,
++                animated.loc,
++            )?;
+             canvas.painted = true;
+         }
+ 
+@@ -111,7 +132,15 @@ impl WarpCanvases {
+             return None;
+         }
+         let canvas = self.sized(gles, tile.id(), (size.w, size.h).into())?;
+-        render_content(gles, &mut canvas.texture, tile, size, scale)?;
++        render_content(
++            gles,
++            &mut canvas.texture,
++            &mut canvas.drawn_from,
++            &mut canvas.levels,
++            tile,
++            size,
++            scale,
++        )?;
+         Some(canvas.drawn(rect.to_f64()))
+     }
+ 
+@@ -140,6 +169,8 @@ impl WarpCanvases {
+                     commit: CommitCounter::default(),
+                     painted: false,
+                     used: false,
++                    drawn_from: None,
++                    levels: Vec::new(),
+                 },
+             );
+         }
+@@ -153,6 +184,7 @@ impl Canvas {
+         self.commit.increment();
+         Painted {
+             texture: self.texture.clone(),
++            levels: self.levels.clone(),
+             id: self.id.clone(),
+             commit: self.commit,
+             rect,
+@@ -165,6 +197,8 @@ impl Canvas {
+ fn render_window(
+     gles: &mut GlesRenderer,
+     texture: &mut GlesTexture,
++    drawn_from: &mut Option<ContentKey>,
++    levels: &mut Vec<GlesTexture>,
+     request: &mut WarpRequest<'_, '_>,
+     size: Size<i32, Physical>,
+     at: Point<f64, Logical>,
+@@ -191,7 +225,7 @@ fn render_window(
+         request.style,
+     );
+ 
+-    fill(gles, texture, &elements, size, scale)
++    fill(gles, texture, drawn_from, levels, &elements, size, scale)
+ }
+ 
+ /// Draws the client's surfaces with its window geometry's corner at the
+@@ -199,6 +233,8 @@ fn render_window(
+ fn render_content(
+     gles: &mut GlesRenderer,
+     texture: &mut GlesTexture,
++    drawn_from: &mut Option<ContentKey>,
++    levels: &mut Vec<GlesTexture>,
+     tile: &Tile,
+     size: Size<i32, Physical>,
+     scale: Scale<f64>,
+@@ -211,29 +247,82 @@ fn render_content(
+             .to_physical_precise_round(scale);
+     let elements =
+         transformed_surface_elements(gles, tile.surface(), origin, scale, 1.0, Kind::Unspecified);
+-    fill(gles, texture, &elements, size, scale)
++    fill(gles, texture, drawn_from, levels, &elements, size, scale)
+ }
+ 
+-/// Replaces `texture` with `elements`, then builds the mipmaps a shrinking
+-/// or blurring draw samples.
++/// Replaces `texture` with `elements`, then draws its half-size copies. When
++/// the elements are the ones the texture was painted from, at the same
++/// commits, nothing is drawn: a window that shrinks into the dock or blurs
++/// while it resizes mostly does not change from one frame to the next. The
++/// copies stand in for mipmaps, which some GPU drivers build on the CPU,
++/// every frame, and make animations stutter.
+ fn fill<E: RenderElement<GlesRenderer>>(
+     gles: &mut GlesRenderer,
+     texture: &mut GlesTexture,
++    drawn_from: &mut Option<ContentKey>,
++    levels: &mut Vec<GlesTexture>,
+     elements: &[E],
+     size: Size<i32, Physical>,
+     scale: Scale<f64>,
+ ) -> Option<()> {
++    let key: ContentKey = elements
++        .iter()
++        .map(|element| (element.id().clone(), element.current_commit()))
++        .collect();
++    if drawn_from.as_ref() == Some(&key) {
++        return Some(());
++    }
+     let mut target = gles.bind(texture).ok()?;
+     OutputDamageTracker::new(size, scale, Transform::Normal)
+         .render_output(gles, &mut target, 0, elements, TRANSPARENT)
+         .ok()?;
+     drop(target);
++    halve(gles, texture, levels)?;
++    *drawn_from = Some(key);
++    Some(())
++}
+ 
+-    let texture_id = texture.tex_id();
+-    gles.with_context(|gl| unsafe {
+-        gl.BindTexture(ffi::TEXTURE_2D, texture_id);
+-        gl.GenerateMipmap(ffi::TEXTURE_2D);
+-        gl.BindTexture(ffi::TEXTURE_2D, 0);
+-    })
+-    .ok()
++/// Draws `texture` into `levels`, each copy half the size of the one before. A linear-filtered
++/// draw at half size averages each two by two texels, as a mipmap level does.
++fn halve(
++    gles: &mut GlesRenderer,
++    texture: &GlesTexture,
++    levels: &mut Vec<GlesTexture>,
++) -> Option<()> {
++    let mut source = texture.clone();
++    for level in 0..BLUR_LEVELS {
++        let size = source.size();
++        let half = Size::<i32, BufferCoords>::from(((size.w / 2).max(1), (size.h / 2).max(1)));
++        if levels.get(level).is_none_or(|copy| copy.size() != half) {
++            let copy = gles.create_buffer(Fourcc::Abgr8888, half).ok()?;
++            levels.truncate(level);
++            levels.push(copy);
++        }
++        let area = Rectangle::from_size(Size::<i32, Physical>::from((half.w, half.h)));
++        let mut target = gles.bind(&mut levels[level]).ok()?;
++        let mut frame = gles
++            .render(&mut target, area.size, Transform::Normal)
++            .ok()?;
++        frame.clear(TRANSPARENT.into(), &[area]).ok()?;
++        frame
++            .render_texture_from_to(
++                &source,
++                Rectangle::from_size(size).to_f64(),
++                area,
++                &[area],
++                &[],
++                Transform::Normal,
++                1.0,
++                None,
++                &[],
++            )
++            .ok()?;
++        // The next copy and the warp draw on this same context, which keeps the order of its
++        // commands, so there is no fence to wait for.
++        let _in_order = frame.finish().ok()?;
++        drop(target);
++        source = levels[level].clone();
++    }
++    levels.truncate(BLUR_LEVELS);
++    Some(())
+ }
+diff --git a/compositor/src/rendering/warp/element.rs b/compositor/src/rendering/warp/element.rs
+index a6c5dd1..270894a 100644
+--- a/compositor/src/rendering/warp/element.rs
++++ b/compositor/src/rendering/warp/element.rs
+@@ -115,6 +115,7 @@ impl WarpElement {
+             .collect();
+         let draw = WarpDraw {
+             texture: &self.canvas.texture,
++            levels: &self.canvas.levels,
+             projection: *frame.projection(),
+             window: [
+                 self.canvas.rect.loc.x as f32,
+diff --git a/compositor/src/shaders/warp/liquid.frag b/compositor/src/shaders/warp/liquid.frag
+index 870d7e4..14b5c2f 100644
+--- a/compositor/src/shaders/warp/liquid.frag
++++ b/compositor/src/shaders/warp/liquid.frag
+@@ -7,9 +7,9 @@
+ 
+ precision highp float;
+ 
+-// Mip level the frosted window is read from: a blur dozens of pixels wide for
+-// the cost of one texture fetch.
+-const float FROST_LOD = 6.0;
++// The frost reads small copies of the window, each half the size of the one
++// before (drawn by the GPU, in place of mipmaps): a blur dozens of pixels wide
++// for the cost of two texture fetches.
+ // How far the glass is lifted towards white, all over and at its rim.
+ const float SHEEN = 0.10;
+ const float RIM_SHEEN = 0.22;
+@@ -19,7 +19,11 @@ const float RIM_WIDTH = 6.0;
+ // shape longer than that shows the icon centred in it instead.
+ const float ICON_SQUEEZE = 1.1;
+ 
++// The sharper of the two copies around the frost's depth, and the one half its
++// size, with how far between them the frost lies.
+ uniform sampler2D tex;
++uniform sampler2D softer;
++uniform float blend;
+ uniform sampler2D icon;
+ uniform float alpha;
+ uniform vec4 corners_top;
+@@ -48,7 +52,8 @@ void main() {
+     }
+ 
+     float reveal = shape.z;
+-    vec4 window = textureLod(tex, content.xy + v_grid * content.zw, (1.0 - reveal) * FROST_LOD);
++    vec2 at = content.xy + v_grid * content.zw;
++    vec4 window = mix(texture(tex, at), texture(softer, at), blend);
+     float rim = 1.0 - smoothstep(0.0, RIM_WIDTH, -d);
+     vec3 frost = mix(window.rgb / max(window.a, 1e-3), vec3(1.0), SHEEN + RIM_SHEEN * rim);
+     vec4 body = mix(vec4(frost, 1.0), window, reveal);
+diff --git a/compositor/src/shaders/warp/mod.rs b/compositor/src/shaders/warp/mod.rs
+index de9b3d2..6ce0346 100644
+--- a/compositor/src/shaders/warp/mod.rs
++++ b/compositor/src/shaders/warp/mod.rs
+@@ -85,6 +85,8 @@ pub struct DustProgram {
+ pub struct LiquidProgram {
+     common: Common,
+     icon: Location,
++    softer: Location,
++    blend: Location,
+     corners_top: Location,
+     corners_bottom: Location,
+     content: Location,
+@@ -95,6 +97,54 @@ pub struct LiquidProgram {
+ pub struct ResizeBlurProgram {
+     common: Common,
+     blur: Location,
++    softer: Location,
++    blend: Location,
++}
++
++/// How many halvings the frost and the resize blur reach at their strongest.
++const MAX_BLUR_LEVEL: f32 = 6.0;
++/// The texture unit of the softer of the two levels a blur blends.
++const SOFTER_UNIT: u32 = 2;
++
++/// The two copies around halving depth `depth` (0 is the canvas itself) and how far between them
++/// it lies.
++fn levels_around<'a>(draw: &WarpDraw<'a>, depth: f32) -> (&'a GlesTexture, &'a GlesTexture, f32) {
++    let deepest = draw.levels.len() as f32;
++    let depth = depth.clamp(0.0, MAX_BLUR_LEVEL.min(deepest));
++    let lower = depth.floor() as usize;
++    let level = |index: usize| -> &'a GlesTexture {
++        match index {
++            0 => draw.texture,
++            _ => draw.levels.get(index - 1).unwrap_or(draw.texture),
++        }
++    };
++    let upper = (lower + 1).min(draw.levels.len());
++    (level(lower), level(upper), depth - lower as f32)
++}
++
++/// Binds `texture` to the softer unit, filtered the way the copies are drawn.
++unsafe fn bind_softer(gl: &ffi::Gles2, texture: &GlesTexture) {
++    unsafe {
++        gl.ActiveTexture(ffi::TEXTURE0 + SOFTER_UNIT);
++        gl.BindTexture(ffi::TEXTURE_2D, texture.tex_id());
++        for (parameter, value) in [
++            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
++            (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
++            (ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE),
++            (ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE),
++        ] {
++            gl.TexParameteri(ffi::TEXTURE_2D, parameter, value as ffi::types::GLint);
++        }
++        gl.ActiveTexture(ffi::TEXTURE0);
++    }
++}
++
++unsafe fn unbind_softer(gl: &ffi::Gles2) {
++    unsafe {
++        gl.ActiveTexture(ffi::TEXTURE0 + SOFTER_UNIT);
++        gl.BindTexture(ffi::TEXTURE_2D, 0);
++        gl.ActiveTexture(ffi::TEXTURE0);
++    }
+ }
+ 
+ /// Everything a liquid frame needs, in output-local physical pixels.
+@@ -137,8 +187,11 @@ impl DustUniforms {
+ }
+ 
+ /// One warped draw of a canvas.
++#[derive(Clone, Copy)]
+ pub struct WarpDraw<'a> {
+     pub texture: &'a GlesTexture,
++    /// The texture halved again and again, smallest last.
++    pub levels: &'a [GlesTexture],
+     pub projection: [f32; 9],
+     /// The canvas in output-local physical pixels: x, y, width, height.
+     pub window: [f32; 4],
+@@ -192,6 +245,8 @@ impl WarpShaders {
+                 liquid: LiquidProgram {
+                     common: liquid,
+                     icon: location(gl, liquid.program, c"icon"),
++                    softer: location(gl, liquid.program, c"softer"),
++                    blend: location(gl, liquid.program, c"blend"),
+                     corners_top: location(gl, liquid.program, c"corners_top"),
+                     corners_bottom: location(gl, liquid.program, c"corners_bottom"),
+                     content: location(gl, liquid.program, c"content"),
+@@ -200,6 +255,8 @@ impl WarpShaders {
+                 resize_blur: ResizeBlurProgram {
+                     common: resize_blur,
+                     blur: location(gl, resize_blur.program, c"blur"),
++                    softer: location(gl, resize_blur.program, c"softer"),
++                    blend: location(gl, resize_blur.program, c"blend"),
+                 },
+             })
+         })??;
+@@ -283,7 +340,16 @@ impl LiquidProgram {
+             icon.map_or(0.0, |_| uniforms.icon_alpha),
+         ];
+         unsafe {
+-            run(gl, &self.common, draw, LIQUID_VERTICES, || {
++            let (sharper, softer, blend) =
++                levels_around(draw, (1.0 - uniforms.reveal) * MAX_BLUR_LEVEL);
++            let draw = WarpDraw {
++                texture: sharper,
++                ..*draw
++            };
++            bind_softer(gl, softer);
++            run(gl, &self.common, &draw, LIQUID_VERTICES, || {
++                gl.Uniform1i(self.softer, SOFTER_UNIT as ffi::types::GLint);
++                gl.Uniform1f(self.blend, blend);
+                 // Without an icon the sampler still needs a texture; the
+                 // canvas serves, its own filtering left alone.
+                 gl.ActiveTexture(ffi::TEXTURE1);
+@@ -308,6 +374,7 @@ impl LiquidProgram {
+             gl.ActiveTexture(ffi::TEXTURE1);
+             gl.BindTexture(ffi::TEXTURE_2D, 0);
+             gl.ActiveTexture(ffi::TEXTURE0);
++            unbind_softer(gl);
+         }
+     }
+ }
+@@ -320,10 +387,19 @@ impl ResizeBlurProgram {
+     ///
+     /// `gl` must belong to the current frame's context.
+     pub unsafe fn draw(&self, gl: &ffi::Gles2, draw: &WarpDraw<'_>, strength: f32, radius: f32) {
++        let (sharper, softer, blend) = levels_around(draw, strength * MAX_BLUR_LEVEL);
++        let draw = WarpDraw {
++            texture: sharper,
++            ..*draw
++        };
+         unsafe {
+-            run(gl, &self.common, draw, QUAD_VERTICES, || {
++            bind_softer(gl, softer);
++            run(gl, &self.common, &draw, QUAD_VERTICES, || {
+                 gl.Uniform2f(self.blur, strength, radius);
++                gl.Uniform1i(self.softer, SOFTER_UNIT as ffi::types::GLint);
++                gl.Uniform1f(self.blend, blend);
+             });
++            unbind_softer(gl);
+         }
+     }
+ }
+@@ -346,8 +422,9 @@ unsafe fn run(
+         gl.UseProgram(common.program);
+         gl.ActiveTexture(ffi::TEXTURE0);
+         gl.BindTexture(ffi::TEXTURE_2D, draw.texture.tex_id());
++        // The canvas has no mipmaps (see `warp::canvas::fill`).
+         for (parameter, value) in [
+-            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR_MIPMAP_LINEAR),
++            (ffi::TEXTURE_MIN_FILTER, ffi::LINEAR),
+             (ffi::TEXTURE_MAG_FILTER, ffi::LINEAR),
+             (ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE),
+             (ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE),
+diff --git a/compositor/src/shaders/warp/resize_blur.frag b/compositor/src/shaders/warp/resize_blur.frag
+index 632a07f..0b858bc 100644
+--- a/compositor/src/shaders/warp/resize_blur.frag
++++ b/compositor/src/shaders/warp/resize_blur.frag
+@@ -1,18 +1,23 @@
+ #version 300 es
+ 
+ // A window's content frosted while it changes size. The blur deepens with
+-// `strength` by reading ever coarser mip levels, and a golden-angle spiral of
+-// taps one level's texel wide smooths the blocks a mip alone would show. At
+-// strength 0 it reads the base level in one place: the content, untouched.
++// `strength` by reading ever smaller copies of the content, each half the
++// size of the one before (drawn by the GPU, in place of mipmaps), blending
++// the two copies around the depth wanted. A small golden-angle spiral of taps,
++// a texel or two of each copy wide, smooths the blocks a copy alone would show.
++// At strength 0 the taps meet in one place: the content, untouched.
+ 
+ precision highp float;
+ 
+-const float MAX_LOD = 6.0;
+ const float SPREAD = 2.0;
+-const int TAPS = 16;
++const int TAPS = 8;
+ const float GOLDEN_ANGLE = 2.39996323;
+ 
++// The sharper of the two copies, and the one half its size.
+ uniform sampler2D tex;
++uniform sampler2D softer;
++// How far between the two copies the blur lies, 0 to 1.
++uniform float blend;
+ uniform float alpha;
+ uniform vec4 window;
+ // Blur strength from 0 to 1, then the corner radius in physical pixels.
+@@ -31,13 +36,16 @@ void main() {
+         discard;
+     }
+ 
+-    float lod = blur.x * MAX_LOD;
+-    vec2 reach = SPREAD * (exp2(lod) - 1.0) / vec2(textureSize(tex, 0));
+-    vec4 sum = vec4(0.0);
++    float spread = SPREAD * min(blur.x * 8.0, 1.0);
++    vec2 sharper_reach = spread / vec2(textureSize(tex, 0));
++    vec2 softer_reach = spread / vec2(textureSize(softer, 0));
++    vec4 sharp = vec4(0.0);
++    vec4 soft = vec4(0.0);
+     for (int i = 0; i < TAPS; i++) {
+         float t = (float(i) + 0.5) / float(TAPS);
+-        float angle = float(i) * GOLDEN_ANGLE;
+-        sum += textureLod(tex, v_uv + vec2(cos(angle), sin(angle)) * sqrt(t) * reach, lod);
++        vec2 direction = vec2(cos(float(i) * GOLDEN_ANGLE), sin(float(i) * GOLDEN_ANGLE)) * sqrt(t);
++        sharp += texture(tex, v_uv + direction * sharper_reach);
++        soft += texture(softer, v_uv + direction * softer_reach);
+     }
+-    color = sum / float(TAPS) * (coverage * alpha);
++    color = mix(sharp, soft, blend) / float(TAPS) * (coverage * alpha);
+ }
+diff --git a/compositor/src/shell/fullscreen_desktop.rs b/compositor/src/shell/fullscreen_desktop.rs
+new file mode 100644
+index 0000000..e0c769d
+--- /dev/null
++++ b/compositor/src/shell/fullscreen_desktop.rs
+@@ -0,0 +1,162 @@
++//! Full screen on a desktop of its own, as on macOS: on a floating workspace a window that goes
++//! full screen moves to a new desktop just after the one it left, and the view slides to it.
++//! When it leaves full screen it moves back and the view slides home. A full-screen desktop
++//! that has become empty, because its window left or closed, goes away once the view is off it.
++
++use super::{Location, Shell, monitor::Monitor, workspace::Workspace};
++use crate::{layout::WorkspaceMode, shell::tile::WindowState, utils::id::WindowId};
++
++impl Shell {
++    pub fn set_fullscreen_desktops(&mut self, enabled: bool) {
++        self.fullscreen_desktops = enabled;
++    }
++
++    /// What the green title-bar button does to window `id`: full screen on a desktop of its
++    /// own where that is on, as on a Mac; otherwise it fills the screen and keeps the bar.
++    pub fn green_button_state(&self, id: WindowId) -> WindowState {
++        let floating = self
++            .location(id)
++            .and_then(|location| self.workspace(location))
++            .is_some_and(|workspace| {
++                workspace.mode() == WorkspaceMode::Floating || workspace.fullscreen_home().is_some()
++            });
++        if self.fullscreen_desktops && floating {
++            WindowState::Fullscreen
++        } else {
++            WindowState::Maximized
++        }
++    }
++
++    /// Follows a window from `before` to `after`: onto its own desktop as it goes full screen,
++    /// back home as it leaves.
++    pub(super) fn follow_fullscreen(
++        &mut self,
++        id: WindowId,
++        before: WindowState,
++        after: WindowState,
++    ) {
++        match (
++            before == WindowState::Fullscreen,
++            after == WindowState::Fullscreen,
++        ) {
++            (false, true) => self.enter_fullscreen_desktop(id),
++            (true, false) => self.leave_fullscreen_desktop(id),
++            _ => {}
++        }
++    }
++
++    fn enter_fullscreen_desktop(&mut self, id: WindowId) {
++        let Some(location) = self.location(id) else {
++            return;
++        };
++        let wants_own_desktop = self.fullscreen_desktops
++            && self.workspace(location).is_some_and(|workspace| {
++                workspace.mode() == WorkspaceMode::Floating && workspace.fullscreen_home().is_none()
++            });
++        let Some(index) = self
++            .monitor_by_id(location.output)
++            .and_then(|monitor| monitor.index_of(location.workspace))
++            .filter(|_| wants_own_desktop)
++        else {
++            return;
++        };
++        let after = index + 1;
++        let created = self.each_linked_monitor(location.output, |monitor| {
++            (
++                monitor.id(),
++                monitor.insert_workspace(after, WorkspaceMode::Floating),
++            )
++        });
++        let Some(&(_, desktop)) = created
++            .iter()
++            .find(|(output, _)| *output == location.output)
++        else {
++            return;
++        };
++        let destination = Location {
++            output: location.output,
++            workspace: desktop,
++        };
++        if let Some(workspace) = self.workspace_mut(destination) {
++            workspace.set_fullscreen_home(Some(location.workspace));
++        }
++        if self.move_tile(id, destination) {
++            if let Some(workspace) = self.workspace_mut(destination) {
++                workspace.focus_window(id);
++            }
++            self.activate_index(location.output, after);
++            tracing::info!(window = %id, desktop = after, "full screen on a desktop of its own");
++        }
++    }
++
++    fn leave_fullscreen_desktop(&mut self, id: WindowId) {
++        let Some(location) = self.location(id) else {
++            return;
++        };
++        let Some(home) = self
++            .workspace(location)
++            .and_then(Workspace::fullscreen_home)
++        else {
++            return;
++        };
++        let Some(home_index) = self
++            .monitor_by_id(location.output)
++            .and_then(|monitor| monitor.index_of(home))
++        else {
++            return;
++        };
++        let destination = Location {
++            output: location.output,
++            workspace: home,
++        };
++        if self.move_tile(id, destination) {
++            if let Some(workspace) = self.workspace_mut(destination) {
++                workspace.focus_window(id);
++            }
++            self.activate_index(location.output, home_index);
++            tracing::info!(window = %id, desktop = home_index, "back from full screen");
++        }
++    }
++
++    /// Takes away each full-screen desktop that has nothing left on it. One still on screen
++    /// first slides back to where its window came from; it goes once the slide is over.
++    pub(super) fn close_empty_fullscreen_desktops(&mut self) {
++        let vacated: Vec<(Location, usize, bool)> = self
++            .monitors
++            .iter()
++            .filter(|monitor| !monitor.is_switching() && !monitor.is_swiping())
++            .flat_map(|monitor| vacated_desktops(monitor))
++            .collect();
++        for (desktop, return_to, on_screen) in vacated {
++            if on_screen {
++                self.activate_index(desktop.output, return_to);
++            } else {
++                self.remove_workspace(desktop.output, desktop.workspace);
++            }
++        }
++    }
++}
++
++/// The empty full-screen desktops on `monitor`, the index to return to from each, and whether
++/// it is the one on screen.
++fn vacated_desktops(monitor: &Monitor) -> Vec<(Location, usize, bool)> {
++    monitor
++        .workspaces()
++        .iter()
++        .enumerate()
++        .filter_map(|(index, workspace)| {
++            let home = workspace.fullscreen_home()?;
++            if !workspace.is_empty() || !workspace.closing().is_empty() {
++                return None;
++            }
++            let return_to = monitor
++                .index_of(home)
++                .unwrap_or_else(|| index.saturating_sub(1));
++            let location = Location {
++                output: monitor.id(),
++                workspace: workspace.id(),
++            };
++            Some((location, return_to, monitor.active_index() == index))
++        })
++        .collect()
++}
+diff --git a/compositor/src/shell/mod.rs b/compositor/src/shell/mod.rs
+index c7c6cb2..5021110 100644
+--- a/compositor/src/shell/mod.rs
++++ b/compositor/src/shell/mod.rs
+@@ -9,6 +9,7 @@ pub mod dust;
+ mod floating_drag;
+ pub mod focus;
+ pub mod focus_history;
++mod fullscreen_desktop;
+ pub mod gaming;
+ pub mod grab;
+ pub mod home_rect;
+@@ -314,6 +315,9 @@ pub struct Shell {
+     pub activated: Option<Window>,
+ 
+     default_mode: WorkspaceMode,
++    /// `compositor.fullscreen_desktop`: a window going full screen on a floating
++    /// workspace gets a desktop of its own.
++    fullscreen_desktops: bool,
+     gaps: Gaps,
+     /// The feel every monitor's viewport is given, kept here so a monitor
+     /// plugged in later gets the same one. `None` disables motion.
+@@ -371,6 +375,7 @@ impl Shell {
+             popups: PopupManager::default(),
+             activated: None,
+             default_mode: config.compositor.layout,
++            fullscreen_desktops: config.compositor.fullscreen_desktop,
+             gaps: Gaps {
+                 inner: config.appearance.gaps_inner.into(),
+                 outer: config.appearance.gaps_outer.into(),
+@@ -1290,12 +1295,15 @@ impl Shell {
+         let Some(tile) = self.tile_mut(id) else {
+             return false;
+         };
+-        if tile.state() == state {
++        let before = tile.state();
++        if before == state {
+             tile.restore();
+         } else {
+             tile.set_state(state);
+         }
++        let after = tile.state();
+         self.mark_dirty(id);
++        self.follow_fullscreen(id, before, after);
+         true
+     }
+ 
+@@ -1316,11 +1324,13 @@ impl Shell {
+         let Some(tile) = self.tile_mut(id) else {
+             return false;
+         };
+-        if tile.state() == state {
++        let before = tile.state();
++        if before == state {
+             return false;
+         }
+         tile.set_state(state);
+         self.mark_dirty(id);
++        self.follow_fullscreen(id, before, state);
+         true
+     }
+ 
+@@ -1330,11 +1340,14 @@ impl Shell {
+         let Some(tile) = self.tile_mut(id) else {
+             return false;
+         };
+-        if matches!(tile.state(), WindowState::Tiled | WindowState::Floating) {
++        let before = tile.state();
++        if matches!(before, WindowState::Tiled | WindowState::Floating) {
+             return false;
+         }
+         tile.restore();
++        let after = tile.state();
+         self.mark_dirty(id);
++        self.follow_fullscreen(id, before, after);
+         true
+     }
+ 
+@@ -1566,6 +1579,7 @@ impl Shell {
+     /// it on every iteration — including every pointer motion — is fine.
+     pub fn refresh(&mut self) {
+         self.reap_dead();
++        self.close_empty_fullscreen_desktops();
+         self.resolve_transactions();
+         self.normalize_all();
+ 
+diff --git a/compositor/src/shell/monitor.rs b/compositor/src/shell/monitor.rs
+index 0b4fd0a..8a2062a 100644
+--- a/compositor/src/shell/monitor.rs
++++ b/compositor/src/shell/monitor.rs
+@@ -358,6 +358,23 @@ impl Monitor {
+         self.workspaces.len() - 1
+     }
+ 
++    /// Puts a fresh workspace in `mode` at `index`, shifting the ones after it.
++    /// The workspace on screen stays on screen.
++    pub(super) fn insert_workspace(&mut self, index: usize, mode: WorkspaceMode) -> WorkspaceId {
++        let index = index.min(self.workspaces.len());
++        let workspace = self.fresh_workspace_in(mode);
++        let id = workspace.id();
++        self.workspaces.insert(index, workspace);
++        if index <= self.active {
++            self.active += 1;
++            self.switch.snap_to(self.active);
++        }
++        if index <= self.previous {
++            self.previous += 1;
++        }
++        id
++    }
++
+     /// Puts a fresh workspace first. Every index moves up one, and the
+     /// viewport is the caller's to renumber.
+     fn prepend_workspace(&mut self) {
+@@ -747,6 +764,10 @@ impl Monitor {
+             WorkspaceRef::Relative(delta) => {
+                 Some((self.active as i64 + delta as i64).clamp(0, last as i64) as usize)
+             }
++            WorkspaceRef::Cycle(delta) => {
++                let count = last as i64 + 1;
++                Some((self.active as i64 + delta as i64).rem_euclid(count) as usize)
++            }
+             WorkspaceRef::Previous => Some(self.previous.min(last)),
+         }
+     }
+@@ -943,6 +964,16 @@ mod tests {
+         assert_eq!(monitor.resolve(WorkspaceRef::Relative(1)), Some(1));
+     }
+ 
++    #[test]
++    fn cycling_wraps_round_both_ends() {
++        let mut monitor = monitor(3);
++        monitor.active = 2;
++        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(1)), Some(0));
++        monitor.active = 0;
++        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(-1)), Some(2));
++        assert_eq!(monitor.resolve(WorkspaceRef::Cycle(1)), Some(1));
++    }
++
+     #[test]
+     fn previous_returns_where_you_came_from() {
+         let mut monitor = monitor(4);
+diff --git a/compositor/src/shell/tests/fullscreen_desktop.rs b/compositor/src/shell/tests/fullscreen_desktop.rs
+new file mode 100644
+index 0000000..fbe32dd
+--- /dev/null
++++ b/compositor/src/shell/tests/fullscreen_desktop.rs
+@@ -0,0 +1,72 @@
++//! The desktops made for full-screen windows: inserting one keeps the desktop on screen where
++//! it is, and one left empty is taken away, or slid off first when it is on screen.
++
++use anyhow::Context;
++use smithay::output::Output;
++
++use super::Fixture;
++use crate::{layout::WorkspaceMode, utils::id::OutputId};
++
++fn three_desktops() -> anyhow::Result<(Fixture, Output, OutputId)> {
++    let mut fixture = Fixture::new()?;
++    let output = fixture.plug("DP-1", (1920, 1080));
++    let id = fixture.monitor(&output)?.id();
++    fixture
++        .shell
++        .create_workspace(id)
++        .context("second desktop")?;
++    fixture
++        .shell
++        .create_workspace(id)
++        .context("third desktop")?;
++    Ok((fixture, output, id))
++}
++
++#[test]
++fn inserting_before_the_desktop_on_screen_keeps_it_on_screen() -> anyhow::Result<()> {
++    let (mut fixture, output, id) = three_desktops()?;
++    fixture.shell.activate_index(id, 1);
++    let on_screen = fixture.monitor(&output)?.active().id();
++    let monitor = fixture.shell.monitor_by_id_mut(id).context("monitor")?;
++    monitor.insert_workspace(0, WorkspaceMode::Floating);
++    let monitor = fixture.monitor(&output)?;
++    assert_eq!(monitor.workspaces().len(), 4);
++    assert_eq!(monitor.active().id(), on_screen);
++    assert_eq!(monitor.active_index(), 2);
++    Ok(())
++}
++
++#[test]
++fn an_empty_fullscreen_desktop_off_screen_goes_away() -> anyhow::Result<()> {
++    let (mut fixture, output, id) = three_desktops()?;
++    let home = fixture.monitor(&output)?.workspaces()[0].id();
++    let monitor = fixture.shell.monitor_by_id_mut(id).context("monitor")?;
++    monitor.workspaces_mut()[2].set_fullscreen_home(Some(home));
++    fixture.shell.refresh();
++    assert_eq!(fixture.monitor(&output)?.workspaces().len(), 2);
++    Ok(())
++}
++
++#[test]
++fn an_empty_fullscreen_desktop_on_screen_slides_home_first() -> anyhow::Result<()> {
++    let (mut fixture, output, id) = three_desktops()?;
++    let home = fixture.monitor(&output)?.workspaces()[0].id();
++    let monitor = fixture.shell.monitor_by_id_mut(id).context("monitor")?;
++    monitor.workspaces_mut()[1].set_fullscreen_home(Some(home));
++    fixture.shell.activate_index(id, 1);
++    let monitor = fixture.shell.monitor_by_id_mut(id).context("monitor")?;
++    monitor.switch_mut().snap_to(1);
++    fixture.shell.refresh();
++    let monitor = fixture.monitor(&output)?;
++    assert_eq!(
++        monitor.active_index(),
++        0,
++        "the view goes back to the home desktop"
++    );
++    assert_eq!(
++        monitor.workspaces().len(),
++        3,
++        "the desktop stays until the slide is over"
++    );
++    Ok(())
++}
+diff --git a/compositor/src/shell/tests/mod.rs b/compositor/src/shell/tests/mod.rs
+index f33abd2..96e108a 100644
+--- a/compositor/src/shell/tests/mod.rs
++++ b/compositor/src/shell/tests/mod.rs
+@@ -7,6 +7,7 @@
+ 
+ mod chosen_placement;
+ mod cross_monitor;
++mod fullscreen_desktop;
+ mod keyboard_handover;
+ mod output_info;
+ mod overview_scope;
+diff --git a/compositor/src/shell/workspace.rs b/compositor/src/shell/workspace.rs
+index 7c413c7..71da2f8 100644
+--- a/compositor/src/shell/workspace.rs
++++ b/compositor/src/shell/workspace.rs
+@@ -21,6 +21,8 @@ pub enum WorkspaceRef {
+     Index(usize),
+     /// Offset from the active workspace. Does not wrap.
+     Relative(i32),
++    /// Offset from the active workspace that wraps round: past the last is the first.
++    Cycle(i32),
+     Previous,
+ }
+ 
+@@ -79,6 +81,10 @@ pub struct Workspace {
+ 
+     pub dirty: Dirty,
+ 
++    /// For a desktop made for one full-screen window: the workspace the window
++    /// came from, where it goes back when it leaves full screen.
++    fullscreen_home: Option<WorkspaceId>,
++
+     scratch_in: Vec<TileInfo>,
+     scratch_out: LayoutOutput,
+ }
+@@ -98,6 +104,7 @@ impl Workspace {
+             output_area: Rectangle::default(),
+             gaps,
+             dirty: Dirty::default(),
++            fullscreen_home: None,
+             scratch_in: Vec::new(),
+             scratch_out: LayoutOutput::default(),
+         }
+@@ -119,6 +126,14 @@ impl Workspace {
+         self.tiles.is_empty()
+     }
+ 
++    pub fn fullscreen_home(&self) -> Option<WorkspaceId> {
++        self.fullscreen_home
++    }
++
++    pub fn set_fullscreen_home(&mut self, home: Option<WorkspaceId>) {
++        self.fullscreen_home = home;
++    }
++
+     pub fn len(&self) -> usize {
+         self.tiles.len()
+     }
+diff --git a/compositor/src/shell/workspace_scope/mod.rs b/compositor/src/shell/workspace_scope/mod.rs
+index 3480868..bb5a888 100644
+--- a/compositor/src/shell/workspace_scope/mod.rs
++++ b/compositor/src/shell/workspace_scope/mod.rs
+@@ -68,7 +68,7 @@ impl Shell {
+         self.linked(output) == [output]
+     }
+ 
+-    fn each_linked_monitor<T>(
++    pub(super) fn each_linked_monitor<T>(
+         &mut self,
+         from: OutputId,
+         mut act: impl FnMut(&mut Monitor) -> T,
+diff --git a/compositor/src/state/actions.rs b/compositor/src/state/actions.rs
+index 68e6c72..e4cfb36 100644
+--- a/compositor/src/state/actions.rs
++++ b/compositor/src/state/actions.rs
+@@ -20,6 +20,7 @@ use windowcontrol::Direction as Cycle;
+ use crate::backend::Preference;
+ use crate::input::keyboard::xkb::xkb_config;
+ use crate::utils::privilege::trusted_executables;
++use crate::utils::reap::reap_in_background;
+ use crate::{
+     controls::Control,
+     input::shortcuts::{Action, Bindings, WorkspaceRef},
+@@ -197,7 +198,7 @@ impl State {
+         let Some(keyboard) = self.wayland.seat.get_keyboard() else {
+             return;
+         };
+-        let xkb = xkb_config(self.config.current.input.swap_caps_and_esc);
++        let xkb = xkb_config(&self.config.current.input);
+ 
+         if let Err(error) = keyboard.set_xkb_config(self, xkb) {
+             tracing::warn!(%error, "the keymap did not change");
+@@ -312,6 +313,8 @@ impl State {
+             .set_primary_output(new.compositor.primary_output.clone());
+         self.shell
+             .set_workspace_scope(new.compositor.workspace_scope);
++        self.shell
++            .set_fullscreen_desktops(new.compositor.fullscreen_desktop);
+ 
+         if self.input.cursor.set_theme(&new.appearance.cursor_theme) {
+             self.queue_pointer_redraw();
+@@ -377,6 +380,10 @@ impl State {
+                 self.shell.set_default_mode(mode);
+             }
+             Update::FocusFollowsMouse(follows) => config.compositor.focus_follows_mouse = follows,
++            Update::FullscreenDesktop(enabled) => {
++                config.compositor.fullscreen_desktop = enabled;
++                self.shell.set_fullscreen_desktops(enabled);
++            }
+             Update::PrimaryOutput(primary_output) => {
+                 self.shell.set_primary_output(primary_output.clone());
+                 config.compositor.primary_output = primary_output;
+@@ -394,6 +401,10 @@ impl State {
+                 config.input.swap_caps_and_esc = swap;
+                 self.apply_keyboard_layout();
+             }
++            Update::SwapCtrlAndSuper(swap) => {
++                config.input.swap_ctrl_and_super = swap;
++                self.apply_keyboard_layout();
++            }
+ 
+             Update::Outputs(outputs) => {
+                 config.compositor.outputs = outputs;
+@@ -494,7 +505,8 @@ impl State {
+         }
+     }
+ 
+-    /// `setsid` reparents the child to init, so the compositor never has to reap.
++    /// `setsid` puts the child in a new session, but the compositor stays its
++    /// parent, so each child is reaped when it exits.
+     fn spawn(&self, argv: &[String]) {
+         let Some((program, args)) = argv.split_first() else {
+             return;
+@@ -527,7 +539,10 @@ impl State {
+         }
+ 
+         match command.spawn() {
+-            Ok(child) => tracing::debug!(program, pid = child.id(), "spawned"),
++            Ok(child) => {
++                tracing::debug!(program, pid = child.id(), "spawned");
++                reap_in_background(child);
++            }
+             Err(err) => tracing::warn!(%err, program, "failed to spawn"),
+         }
+     }
+diff --git a/compositor/src/state/wayland.rs b/compositor/src/state/wayland.rs
+index 2d4ab6e..cd6ba0d 100644
+--- a/compositor/src/state/wayland.rs
++++ b/compositor/src/state/wayland.rs
+@@ -283,7 +283,7 @@ impl WaylandState {
+         // TODO: track seats and their devices as they are hot-plugged.
+         let mut seat_state = SeatState::new();
+         let mut seat = seat_state.new_wl_seat(display, "seat-0");
+-        let xkb = xkb_config(crownos_config::load::<Input>(Input::SECTION).swap_caps_and_esc);
++        let xkb = xkb_config(&crownos_config::load::<Input>(Input::SECTION));
+         seat.add_keyboard(xkb, 200, 65)
+             .with_context(|| "Failed to add a keyboard to the seat")?;
+         seat.add_pointer();
+diff --git a/compositor/src/utils/mod.rs b/compositor/src/utils/mod.rs
+index 79f4be8..e818dea 100644
+--- a/compositor/src/utils/mod.rs
++++ b/compositor/src/utils/mod.rs
+@@ -17,6 +17,7 @@ pub mod pixels;
+ pub mod privilege;
+ pub mod process_env;
+ pub mod raster;
++pub mod reap;
+ pub mod region;
+ pub mod runtime;
+ pub mod scale;
+diff --git a/compositor/src/utils/privilege.rs b/compositor/src/utils/privilege.rs
+index 2a23c5f..f85a456 100644
+--- a/compositor/src/utils/privilege.rs
++++ b/compositor/src/utils/privilege.rs
+@@ -1,6 +1,6 @@
+ use std::{
+     collections::HashSet,
+-    path::PathBuf,
++    path::{Path, PathBuf},
+     sync::{Arc, RwLock},
+ };
+ 
+@@ -64,10 +64,19 @@ pub fn is_trusted_agent(client: &Client, trusted: &TrustedExecutables) -> bool {
+     };
+     trusted
+         .read()
+-        .map(|set| set.contains(&executable))
++        .map(|set| is_trusted_path(&set, &executable))
+         .unwrap_or(false)
+ }
+ 
++/// An entry that ends with `/` trusts every executable below that folder, for
++/// example `/Applications/`. Other entries trust one executable.
++fn is_trusted_path(trusted: &HashSet<PathBuf>, executable: &Path) -> bool {
++    trusted.contains(executable)
++        || trusted.iter().any(|entry| {
++            entry.as_os_str().to_string_lossy().ends_with('/') && executable.starts_with(entry)
++        })
++}
++
+ /// Whether the client is crownlink, the remote desktop's media engine, by the name of its
+ /// executable. A name is no proof, but every privileged client can inject into the user's own
+ /// seat through `crownos_input_v1`, which is more than a guest seat allows.
+@@ -94,3 +103,21 @@ pub type TrustedExecutables = Arc<RwLock<HashSet<PathBuf>>>;
+ pub fn trusted_executables(paths: &[String]) -> HashSet<PathBuf> {
+     paths.iter().map(PathBuf::from).collect()
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_folder_entry_trusts_executables_below_it_only() {
++        let trusted =
++            trusted_executables(&["/Applications/".to_owned(), "/usr/bin/agent".to_owned()]);
++        assert!(is_trusted_path(
++            &trusted,
++            Path::new("/Applications/Files.app/crownos-files")
++        ));
++        assert!(is_trusted_path(&trusted, Path::new("/usr/bin/agent")));
++        assert!(!is_trusted_path(&trusted, Path::new("/usr/bin/other")));
++        assert!(!is_trusted_path(&trusted, Path::new("/ApplicationsEvil/x")));
++    }
++}
+diff --git a/compositor/src/utils/reap.rs b/compositor/src/utils/reap.rs
+new file mode 100644
+index 0000000..62674ca
+--- /dev/null
++++ b/compositor/src/utils/reap.rs
+@@ -0,0 +1,14 @@
++use std::process::Child;
++
++/// Waits for the child on a short-lived thread, so that it does not stay a
++/// zombie after it exits.
++pub fn reap_in_background(mut child: Child) {
++    let spawned = std::thread::Builder::new()
++        .name("reap-child".to_owned())
++        .spawn(move || {
++            let _ = child.wait();
++        });
++    if let Err(err) = spawned {
++        tracing::warn!(%err, "failed to start the thread that reaps a child");
++    }
++}
+diff --git a/config/src/watch.rs b/config/src/watch.rs
+index a752890..ddbf02f 100644
+--- a/config/src/watch.rs
++++ b/config/src/watch.rs
+@@ -26,6 +26,7 @@ type Sink = dyn Fn(Update) + Send + Sync;
+ pub enum Update {
+     DefaultMode(WorkspaceMode),
+     FocusFollowsMouse(bool),
++    FullscreenDesktop(bool),
+     PrimaryOutput(Option<String>),
+     WorkspaceScope(WorkspaceScope),
+     Outputs(Vec<OutputSetting>),
+@@ -33,6 +34,7 @@ pub enum Update {
+     WindowRules(WindowRules),
+     Gaming(GamingOptions),
+     SwapCapsAndEsc(bool),
++    SwapCtrlAndSuper(bool),
+     CustomKeybinds(Vec<Binding>),
+     AppKeybinds(Vec<AppKeybind>),
+     Launcher(Keybind),
+@@ -68,6 +70,11 @@ impl Watch {
+                     compositor::FocusFollowsMouse,
+                     Update::FocusFollowsMouse,
+                 ),
++                key(
++                    &sink,
++                    compositor::FullscreenDesktop,
++                    Update::FullscreenDesktop,
++                ),
+                 key(&sink, compositor::PrimaryOutput, Update::PrimaryOutput),
+                 key(&sink, compositor::Scope, Update::WorkspaceScope),
+                 key(&sink, compositor::Outputs, Update::Outputs),
+@@ -77,6 +84,7 @@ impl Watch {
+                 }),
+                 key(&sink, compositor::Gaming, Update::Gaming),
+                 key(&sink, input::SwapCapsAndEsc, Update::SwapCapsAndEsc),
++                key(&sink, input::SwapCtrlAndSuper, Update::SwapCtrlAndSuper),
+                 key(&sink, keybinds::CustomKeybinds, Update::CustomKeybinds),
+                 key(&sink, keybinds::AppKeybinds, Update::AppKeybinds),
+                 key(&sink, keybinds::Launcher, Update::Launcher),
