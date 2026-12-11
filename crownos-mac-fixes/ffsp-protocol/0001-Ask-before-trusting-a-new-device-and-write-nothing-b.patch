@@ -1,0 +1,2160 @@
+From dbac8507aec8e5fcb836b6aa9048e5ca5f33a1fe Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 06:29:31 +0000
+Subject: [PATCH] Ask before trusting a new device, and write nothing before
+ Accept
+
+A device that finished a first handshake used to be linked, stored and
+able to write files at once. Now:
+
+- A new device emits LinkRequested with its code and waits for the new
+  EngineCommand::ConfirmLink. Nothing is stored and none of its frames
+  are acted on until then; early control frames are held and replayed.
+  Unanswered links are refused after two minutes, and only four may
+  wait at once. EngineConfig::link_policy keeps the old behaviour as
+  LinkPolicy::AcceptAll for platforms that authenticate peers already.
+- An offer touches nothing on disk. On Accept the file is written to a
+  fresh hidden part file (O_CREAT|O_EXCL, so it never follows a symlink)
+  and given its final name only after every chunk verifies, as
+  "name (1).ext" if the name is taken. Offered names are reduced to one
+  visible component: no subdirectories, leading dots, control or bidi
+  characters. Chunk maps and TransferReady wait for Accept, offers above
+  max_receive_bytes (1 TiB by default) are declined, and a cancelled
+  transfer removes its part file.
+- Manifest and chunk-map counts are capped by what the frame holds, so a
+  nine-byte frame can no longer abort the process; chunk-map pages must
+  match the layout.
+- Handshakes time out after ten seconds, at most eight run at once, and a
+  handshake message carrying a payload is rejected.
+- Keepalive echoes are rate-limited, a LaneInvite from the end that does
+  not allocate lanes is ignored, a reconnecting device must present its
+  stored key, and empty files finish on both ends.
+
+tests/peer_safety.rs drives a hand-rolled hostile peer against the real
+engine for each of these.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/control/chunk_map.rs      |   7 +-
+ src/control/manifest_codec.rs |  14 +-
+ src/control/mod.rs            |   2 +-
+ src/control/tests.rs          |  13 +
+ src/engine/command.rs         |   7 +
+ src/engine/config.rs          |  51 +++
+ src/engine/error.rs           |   3 +
+ src/engine/mod.rs             |   3 +-
+ src/engine/peer.rs            |  47 ++-
+ src/engine/receive_file.rs    | 199 +++++++++++
+ src/engine/runtime.rs         | 502 +++++++++++++++++++++-----
+ src/engine/tests.rs           |  29 +-
+ src/link/pairing.rs           |  12 +-
+ src/link/tests.rs             |  20 ++
+ tests/peer_safety.rs          | 655 ++++++++++++++++++++++++++++++++++
+ 15 files changed, 1461 insertions(+), 103 deletions(-)
+ create mode 100644 src/engine/receive_file.rs
+ create mode 100644 tests/peer_safety.rs
+
+diff --git a/src/control/chunk_map.rs b/src/control/chunk_map.rs
+index 340042a..da4c74e 100644
+--- a/src/control/chunk_map.rs
++++ b/src/control/chunk_map.rs
+@@ -55,7 +55,12 @@ impl ChunkMapPage {
+         let transfer = TransferId::new(reader.u32().ok_or(truncated(reader))?);
+         let first = ChunkIndex::new(reader.u32().ok_or(truncated(reader))?);
+         let count = reader.u32().ok_or(truncated(reader))?;
+-        let mut chaining_values = Vec::with_capacity(count as usize);
++        // A page is at most CHUNK_MAP_PAGE_LEN values, and never more than the frame holds.
++        if count > CHUNK_MAP_PAGE_LEN {
++            return Err(ControlError::FieldTooLong);
++        }
++        let fits = reader.remaining() / 32;
++        let mut chaining_values = Vec::with_capacity((count as usize).min(fits));
+         for _ in 0..count {
+             chaining_values.push(reader.array::<32>().ok_or(truncated(reader))?);
+         }
+diff --git a/src/control/manifest_codec.rs b/src/control/manifest_codec.rs
+index 05aa7e3..7435f49 100644
+--- a/src/control/manifest_codec.rs
++++ b/src/control/manifest_codec.rs
+@@ -21,7 +21,13 @@ pub fn encode_manifest(manifest: &Manifest, out: &mut Vec<u8>) -> Result<(), Con
+ 
+ pub(crate) fn read_manifest(reader: &mut ByteReader<'_>) -> Result<Manifest, ControlError> {
+     let count = reader.u32().ok_or(truncated(reader))?;
+-    let mut entries = Vec::with_capacity(count as usize);
++    // The count is the peer's word. Capacity is bounded by what the frame can actually hold, so
++    // a nine-byte frame claiming four billion entries cannot ask for a quarter terabyte.
++    if count > MAX_MANIFEST_ENTRIES {
++        return Err(ControlError::FieldTooLong);
++    }
++    let fits = reader.remaining() / MIN_ENTRY_LEN;
++    let mut entries = Vec::with_capacity((count as usize).min(fits));
+     for _ in 0..count {
+         let name = reader.string().ok_or(truncated(reader))?;
+         let len = reader.u64().ok_or(truncated(reader))?;
+@@ -31,6 +37,12 @@ pub(crate) fn read_manifest(reader: &mut ByteReader<'_>) -> Result<Manifest, Con
+     Ok(Manifest::new(entries))
+ }
+ 
++/// The most entries a manifest may name. The engine moves one file per transfer.
++pub const MAX_MANIFEST_ENTRIES: u32 = 1024;
++
++/// The smallest an encoded entry can be: an empty name's length prefix, a length and a root.
++const MIN_ENTRY_LEN: usize = 2 + 8 + 32;
++
+ pub(crate) const fn truncated(reader: &ByteReader<'_>) -> ControlError {
+     ControlError::Truncated {
+         read: reader.consumed(),
+diff --git a/src/control/mod.rs b/src/control/mod.rs
+index 96ab9d7..5cef838 100644
+--- a/src/control/mod.rs
++++ b/src/control/mod.rs
+@@ -23,7 +23,7 @@ pub use error::ControlError;
+ pub use invite::LaneInvite;
+ pub use keepalive::KeepAlive;
+ pub use lane_report::LaneReport;
+-pub use manifest_codec::encode_manifest;
++pub use manifest_codec::{MAX_MANIFEST_ENTRIES, encode_manifest};
+ pub use message::ControlMessage;
+ pub use opcode::ControlOpcode;
+ pub use reason::EndReason;
+diff --git a/src/control/tests.rs b/src/control/tests.rs
+index bfcc31b..1d70c98 100644
+--- a/src/control/tests.rs
++++ b/src/control/tests.rs
+@@ -207,3 +207,16 @@ fn a_keepalive_distinguishes_the_reply_from_the_question() {
+         ping.nonce
+     );
+ }
++
++#[test]
++fn a_count_larger_than_the_frame_is_refused_without_allocating_for_it() {
++    // Nine bytes that claim four billion manifest entries, and thirteen that claim four billion
++    // chaining values. Either used to abort the whole process on the allocation.
++    let offer = [1u8, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
++    assert!(ControlMessage::parse(&offer).is_err());
++    let map = [5u8, 1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
++    assert!(ControlMessage::parse(&map).is_err());
++    // A count inside the caps that the frame cannot back is a truncation, not an allocation.
++    let short_map = [5u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
++    assert!(ControlMessage::parse(&short_map).is_err());
++}
+diff --git a/src/engine/command.rs b/src/engine/command.rs
+index aa11a7e..c47fc75 100644
+--- a/src/engine/command.rs
++++ b/src/engine/command.rs
+@@ -25,6 +25,13 @@ pub enum EngineCommand {
+         /// Set for a lane joining an established session at an identifier the peer chose.
+         adopt: Option<AdoptedLane>,
+     },
++    /// Answers [`EngineEvent::LinkRequested`](super::EngineEvent::LinkRequested): a person
++    /// compared the code on both screens (or the platform pinned the expected device) and said
++    /// whether to trust it. Only an accepted link is stored or carries files.
++    ConfirmLink {
++        peer: DeviceId,
++        accepted: bool,
++    },
+     /// Offers a file. One file per transfer: the scheduler stripes one payload.
+     Offer {
+         peer: DeviceId,
+diff --git a/src/engine/config.rs b/src/engine/config.rs
+index 751289f..dece99a 100644
+--- a/src/engine/config.rs
++++ b/src/engine/config.rs
+@@ -6,6 +6,20 @@ use crate::engine::Tuning;
+ use crate::link::{LinkStore, StaticIdentity};
+ use crate::platform::{Clock, SystemClock};
+ 
++/// What the engine does when a device it has never linked with finishes a handshake.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum LinkPolicy {
++    /// Emit [`EngineEvent::LinkRequested`](super::EngineEvent::LinkRequested) and hold the
++    /// session until the platform answers with
++    /// [`EngineCommand::ConfirmLink`](super::EngineCommand::ConfirmLink). Nothing is stored and
++    /// nothing the peer sends is acted on before then.
++    #[default]
++    Confirm,
++    /// Trust every completed handshake at once. Only for a platform that has already
++    /// authenticated the peer by other means before handing the engine the lane.
++    AcceptAll,
++}
++
+ /// Everything the engine needs from the platform that it cannot work out for itself.
+ #[derive(Clone)]
+ pub struct EngineConfig {
+@@ -26,11 +40,28 @@ pub struct EngineConfig {
+     pub sample_interval_millis: u64,
+     /// How often each lane is pinged to measure its own round trip.
+     pub keepalive_interval_millis: u64,
++    /// What happens when a new device finishes a handshake.
++    pub link_policy: LinkPolicy,
++    /// The largest file this end agrees to receive. Offers above it are declined.
++    pub max_receive_bytes: u64,
++    /// How long a handshake may take before the lane is dropped.
++    pub handshake_timeout_millis: u64,
++    /// How many handshakes may run at once.
++    pub max_concurrent_handshakes: usize,
++    /// How many new devices may wait for a person's answer at once.
++    pub max_pending_links: usize,
++    /// How long a new device waits for that answer before it is refused.
++    pub link_confirm_timeout_millis: u64,
+ }
+ 
+ impl EngineConfig {
+     pub const DEFAULT_SAMPLE_INTERVAL_MILLIS: u64 = 100;
+     pub const DEFAULT_KEEPALIVE_INTERVAL_MILLIS: u64 = 1_000;
++    pub const DEFAULT_MAX_RECEIVE_BYTES: u64 = 1 << 40;
++    pub const DEFAULT_HANDSHAKE_TIMEOUT_MILLIS: u64 = 10_000;
++    pub const DEFAULT_MAX_CONCURRENT_HANDSHAKES: usize = 8;
++    pub const DEFAULT_MAX_PENDING_LINKS: usize = 4;
++    pub const DEFAULT_LINK_CONFIRM_TIMEOUT_MILLIS: u64 = 120_000;
+ 
+     pub fn new(identity: StaticIdentity, links: Arc<dyn LinkStore>, destination: PathBuf) -> Self {
+         Self {
+@@ -44,9 +75,27 @@ impl EngineConfig {
+             destination,
+             sample_interval_millis: Self::DEFAULT_SAMPLE_INTERVAL_MILLIS,
+             keepalive_interval_millis: Self::DEFAULT_KEEPALIVE_INTERVAL_MILLIS,
++            link_policy: LinkPolicy::Confirm,
++            max_receive_bytes: Self::DEFAULT_MAX_RECEIVE_BYTES,
++            handshake_timeout_millis: Self::DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
++            max_concurrent_handshakes: Self::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
++            max_pending_links: Self::DEFAULT_MAX_PENDING_LINKS,
++            link_confirm_timeout_millis: Self::DEFAULT_LINK_CONFIRM_TIMEOUT_MILLIS,
+         }
+     }
+ 
++    #[must_use]
++    pub const fn with_link_policy(mut self, policy: LinkPolicy) -> Self {
++        self.link_policy = policy;
++        self
++    }
++
++    #[must_use]
++    pub const fn with_max_receive_bytes(mut self, bytes: u64) -> Self {
++        self.max_receive_bytes = bytes;
++        self
++    }
++
+     #[must_use]
+     pub fn with_name(mut self, name: impl Into<String>) -> Self {
+         self.device_name = name.into();
+@@ -88,6 +137,8 @@ impl core::fmt::Debug for EngineConfig {
+             .field("capabilities", &self.capabilities)
+             .field("tuning", &self.tuning)
+             .field("destination", &self.destination)
++            .field("link_policy", &self.link_policy)
++            .field("max_receive_bytes", &self.max_receive_bytes)
+             .finish_non_exhaustive()
+     }
+ }
+diff --git a/src/engine/error.rs b/src/engine/error.rs
+index 8e6306f..ce224d8 100644
+--- a/src/engine/error.rs
++++ b/src/engine/error.rs
+@@ -15,6 +15,9 @@ pub enum EngineError {
+     #[error("no session with {0}")]
+     UnknownPeer(DeviceId),
+ 
++    #[error("{0} is waiting for its verification code to be confirmed")]
++    LinkPending(DeviceId),
++
+     #[error("no transfer is in progress with {0}")]
+     NoTransfer(DeviceId),
+ 
+diff --git a/src/engine/mod.rs b/src/engine/mod.rs
+index 4a46351..2c8ecbf 100644
+--- a/src/engine/mod.rs
++++ b/src/engine/mod.rs
+@@ -14,11 +14,12 @@ mod handshake;
+ mod inbound;
+ mod outbound;
+ mod peer;
++mod receive_file;
+ mod runtime;
+ mod tuning;
+ 
+ pub use command::{AdoptedLane, EngineCommand};
+-pub use config::EngineConfig;
++pub use config::{EngineConfig, LinkPolicy};
+ pub use error::EngineError;
+ pub use event::{Diagnostic, EngineEvent, LaneProgress, TransferOutcome};
+ pub use handle::{Engine, EngineEvents};
+diff --git a/src/engine/peer.rs b/src/engine/peer.rs
+index 90d53c5..160541e 100644
+--- a/src/engine/peer.rs
++++ b/src/engine/peer.rs
+@@ -28,6 +28,9 @@ pub(crate) struct LaneHandle {
+     pub(crate) pending_ping: Option<(u64, u64)>,
+     pub(crate) next_nonce: u64,
+     pub(crate) last_ping_micros: u64,
++    /// When this lane last answered a peer's ping, so a peer that floods pings and never reads
++    /// cannot grow the reply queue without limit.
++    pub(crate) last_echo_micros: Option<u64>,
+ }
+ 
+ impl LaneHandle {
+@@ -71,8 +74,16 @@ pub(crate) struct InboundTransfer {
+     /// The first index of each page that has landed, so completeness is counted rather than
+     /// inferred from the values themselves.
+     pub(crate) pages: std::collections::BTreeSet<u32>,
+-    pub(crate) destination: Arc<File>,
++    /// The part file chunks are written into. Absent until this end accepts: an offer alone
++    /// touches nothing on disk.
++    pub(crate) destination: Option<Arc<File>>,
++    /// Where that part file is, so it can be named on completion or removed on failure.
++    pub(crate) part_path: Option<std::path::PathBuf>,
++    /// The plain name the file will take once it verifies.
++    pub(crate) safe_name: String,
+     pub(crate) started_micros: u64,
++    /// This end said yes. Chunk maps and chunks are ignored until then.
++    pub(crate) accepted: bool,
+     /// The verification tree is complete and chunks are being written.
+     pub(crate) ready: bool,
+ }
+@@ -91,7 +102,21 @@ impl InboundTransfer {
+         self.pages.len() == expected
+     }
+ 
+-    pub(crate) fn absorb_page(&mut self, first: u32, values: &[ChainingValue]) {
++    /// Takes one page of the verification tree, if it is the shape the layout calls for.
++    ///
++    /// A page must start on a page boundary, stay inside the payload and carry exactly the
++    /// values that range needs; anything else from the peer is ignored rather than trusted to
++    /// size an allocation.
++    pub(crate) fn absorb_page(&mut self, first: u32, values: &[ChainingValue]) -> bool {
++        let page = crate::control::CHUNK_MAP_PAGE_LEN;
++        let count = self.layout.count();
++        if self.layout.is_single_subtree() || !first.is_multiple_of(page) || first >= count {
++            return false;
++        }
++        let expected = (count - first).min(page) as usize;
++        if values.len() != expected {
++            return false;
++        }
+         self.pages.insert(first);
+         let needed = self.layout.count() as usize;
+         if self.chaining_values.len() != needed {
+@@ -103,6 +128,7 @@ impl InboundTransfer {
+             };
+             *slot = *value;
+         }
++        true
+     }
+ }
+ 
+@@ -120,6 +146,23 @@ pub(crate) struct PeerState {
+     pub(crate) timeline: Timeline,
+     /// Whether this end allocates lane identifiers.
+     pub(crate) allocates_lanes: bool,
++    /// Set while a new device waits for a person to confirm its code.
++    pub(crate) pending_link: Option<PendingLink>,
++}
++
++/// A device that finished a first handshake and is not yet trusted.
++#[derive(Debug)]
++pub(crate) struct PendingLink {
++    /// What to store if the link is accepted. Nothing is written before then.
++    pub(crate) record: crate::link::LinkRecord,
++    pub(crate) since_micros: u64,
++    /// Control frames that arrived before the answer, replayed in order if it is yes.
++    pub(crate) held: Vec<(LaneId, crate::engine::inbound::InboundKind)>,
++}
++
++impl PendingLink {
++    /// How many early control frames are held for replay; the rest are dropped.
++    pub(crate) const MAX_HELD: usize = 16;
+ }
+ 
+ impl PeerState {
+diff --git a/src/engine/receive_file.rs b/src/engine/receive_file.rs
+new file mode 100644
+index 0000000..272622c
+--- /dev/null
++++ b/src/engine/receive_file.rs
+@@ -0,0 +1,199 @@
++//! Where a received file lives while it arrives, and how it reaches its final name.
++//!
++//! The sender names the file, so nothing about that name is trusted: it is reduced to one plain
++//! component, written first to a fresh hidden part file that cannot follow a symlink or replace
++//! anything, and only given its name once every chunk has verified. An offer alone, or a
++//! transfer that is cancelled or abandoned, never touches a file that was already there.
++
++use std::fs::File;
++use std::io::{Error, ErrorKind};
++use std::path::{Path, PathBuf};
++
++/// Longest name, in bytes, that a received file may take. Leaves room for the part-file
++/// decoration and a collision number inside the usual 255-byte limit.
++const MAX_NAME_BYTES: usize = 200;
++
++/// How many numbered names to try before giving up on a collision.
++const MAX_ATTEMPTS: u32 = 1_000;
++
++/// Reduces an offered name to one plain file name.
++///
++/// Only the last path component is kept (this engine only ever offers bare names), leading dots
++/// are dropped so a sender cannot plant a hidden file such as `.bashrc`, and control and
++/// bidirectional-formatting characters are replaced so the name shows what it is.
++pub(crate) fn safe_file_name(offered: &str) -> String {
++    let last = offered.rsplit(['/', '\\']).next().unwrap_or_default();
++    let cleaned: String = last
++        .chars()
++        .map(|character| {
++            if character.is_control() || is_invisible_format(character) || character == ':' {
++                '_'
++            } else {
++                character
++            }
++        })
++        .collect();
++    let visible = cleaned.trim_start_matches('.').trim();
++    let mut name = if visible.is_empty() {
++        "received".to_owned()
++    } else {
++        visible.to_owned()
++    };
++    if name.len() > MAX_NAME_BYTES {
++        let mut cut = MAX_NAME_BYTES;
++        while !name.is_char_boundary(cut) {
++            cut -= 1;
++        }
++        name.truncate(cut);
++    }
++    name
++}
++
++/// Characters that change how surrounding text is displayed without showing themselves.
++const fn is_invisible_format(character: char) -> bool {
++    matches!(
++        character,
++        '\u{061C}'
++            | '\u{200B}'..='\u{200F}'
++            | '\u{202A}'..='\u{202E}'
++            | '\u{2066}'..='\u{2069}'
++            | '\u{FEFF}'
++    )
++}
++
++/// Creates the hidden file a transfer writes into.
++///
++/// `create_new` is `O_CREAT | O_EXCL`, which fails rather than following a symlink at the final
++/// component, so a link planted in the destination cannot redirect the write.
++pub(crate) fn create_part(
++    directory: &Path,
++    name: &str,
++    transfer: u32,
++) -> std::io::Result<(File, PathBuf)> {
++    std::fs::create_dir_all(directory)?;
++    for attempt in 0..MAX_ATTEMPTS {
++        let path = directory.join(format!(".{name}.{transfer}-{attempt}.ffsp-part"));
++        match File::options()
++            .read(true)
++            .write(true)
++            .create_new(true)
++            .open(&path)
++        {
++            Ok(file) => return Ok((file, path)),
++            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
++            Err(error) => return Err(error),
++        }
++    }
++    Err(Error::new(
++        ErrorKind::AlreadyExists,
++        "no free part-file name",
++    ))
++}
++
++/// Gives a verified part file its final name without replacing anything already there.
++///
++/// A hard link fails if the name exists, even as a dangling symlink, so the first free name in
++/// `name`, `name (1)`, `name (2)`, … is taken atomically. Filesystems without hard links (FAT and
++/// some Android storage) fall back to checking and renaming.
++pub(crate) fn install(part: &Path, directory: &Path, name: &str) -> std::io::Result<PathBuf> {
++    for attempt in 0..MAX_ATTEMPTS {
++        let candidate = directory.join(numbered(name, attempt));
++        match std::fs::hard_link(part, &candidate) {
++            Ok(()) => {
++                std::fs::remove_file(part)?;
++                return Ok(candidate);
++            }
++            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
++            Err(_) => {
++                if std::fs::symlink_metadata(&candidate).is_ok() {
++                    continue;
++                }
++                std::fs::rename(part, &candidate)?;
++                return Ok(candidate);
++            }
++        }
++    }
++    Err(Error::new(
++        ErrorKind::AlreadyExists,
++        "no free name for the received file",
++    ))
++}
++
++/// Removes a part file that will never be finished.
++pub(crate) fn discard(part: &Path) {
++    let _ = std::fs::remove_file(part);
++}
++
++fn numbered(name: &str, attempt: u32) -> String {
++    if attempt == 0 {
++        return name.to_owned();
++    }
++    match name.rsplit_once('.') {
++        Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({attempt}).{extension}"),
++        _ => format!("{name} ({attempt})"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::unwrap_used, clippy::expect_used)]
++
++    use super::*;
++
++    #[test]
++    fn names_are_reduced_to_one_visible_component() {
++        assert_eq!(safe_file_name("report.pdf"), "report.pdf");
++        assert_eq!(safe_file_name("sub/dir/evil.txt"), "evil.txt");
++        assert_eq!(safe_file_name(".ssh/authorized_keys"), "authorized_keys");
++        assert_eq!(safe_file_name(".bashrc"), "bashrc");
++        assert_eq!(safe_file_name("..."), "received");
++        assert_eq!(safe_file_name("a\u{202E}fdp.exe"), "a_fdp.exe");
++        assert_eq!(safe_file_name("line\nbreak\u{1b}[31m"), "line_break_[31m");
++        assert!(safe_file_name(&"x".repeat(400)).len() <= MAX_NAME_BYTES);
++        assert!(safe_file_name(&"é".repeat(300)).is_char_boundary(0));
++    }
++
++    #[test]
++    fn numbering_keeps_the_extension() {
++        assert_eq!(numbered("a.txt", 0), "a.txt");
++        assert_eq!(numbered("a.txt", 2), "a (2).txt");
++        assert_eq!(numbered("archive", 1), "archive (1)");
++        assert_eq!(numbered(".hidden", 1), ".hidden (1)");
++    }
++
++    fn scratch(name: &str) -> PathBuf {
++        let path = std::env::temp_dir().join(format!("ffsp-recv-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&path);
++        std::fs::create_dir_all(&path).unwrap();
++        path
++    }
++
++    #[test]
++    fn an_existing_file_is_never_replaced() {
++        let directory = scratch("keep");
++        std::fs::write(directory.join("keep.txt"), b"old").unwrap();
++        let (_file, part) = create_part(&directory, "keep.txt", 1).unwrap();
++        std::fs::write(&part, b"new").unwrap();
++        let landed = install(&part, &directory, "keep.txt").unwrap();
++        assert_eq!(landed, directory.join("keep (1).txt"));
++        assert_eq!(std::fs::read(directory.join("keep.txt")).unwrap(), b"old");
++        assert_eq!(std::fs::read(landed).unwrap(), b"new");
++        assert!(!part.exists());
++        let _ = std::fs::remove_dir_all(&directory);
++    }
++
++    #[test]
++    fn a_symlink_in_the_destination_is_not_followed() {
++        let directory = scratch("link");
++        let outside = scratch("link-outside").join("target.txt");
++        std::fs::write(&outside, b"BEFORE").unwrap();
++        std::os::unix::fs::symlink(&outside, directory.join("link.txt")).unwrap();
++        let (_file, part) = create_part(&directory, "link.txt", 1).unwrap();
++        std::fs::write(&part, b"ATTACKER").unwrap();
++        let landed = install(&part, &directory, "link.txt").unwrap();
++        assert_eq!(landed, directory.join("link (1).txt"));
++        assert_eq!(std::fs::read(&outside).unwrap(), b"BEFORE");
++        let _ = std::fs::remove_dir_all(&directory);
++        let _ = std::fs::remove_dir_all(outside.parent().unwrap());
++    }
++}
+diff --git a/src/engine/runtime.rs b/src/engine/runtime.rs
+index 23cf66e..fe2fdaa 100644
+--- a/src/engine/runtime.rs
++++ b/src/engine/runtime.rs
+@@ -1,6 +1,7 @@
+ use std::collections::BTreeMap;
+ use std::fs::File;
+ use std::path::Path;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+@@ -13,13 +14,14 @@ use crate::control::{
+ use crate::crypto::has_aes_hardware;
+ use crate::device::DeviceId;
+ use crate::engine::command::{AdoptedLane, EngineCommand};
+-use crate::engine::config::EngineConfig;
++use crate::engine::config::{EngineConfig, LinkPolicy};
+ use crate::engine::error::EngineError;
+ use crate::engine::event::{Diagnostic, EngineEvent, LaneProgress, TransferOutcome};
+ use crate::engine::handshake::{self, FIRST_LANE};
+ use crate::engine::inbound::{Inbound, InboundKind, InboundSink, LaneReader, SharedSink};
+ use crate::engine::outbound::{LaneNotice, LaneWriter, Outbound};
+-use crate::engine::peer::{InboundTransfer, LaneHandle, OutboundTransfer, PeerState};
++use crate::engine::peer::{InboundTransfer, LaneHandle, OutboundTransfer, PeerState, PendingLink};
++use crate::engine::receive_file;
+ use crate::io::{ChunkBuffer, ChunkBufferPool, PositionalRead, reserve, supports_positional_write};
+ use crate::link::{HandshakeOutcome, LinkRecord};
+ use crate::medium::{LaneChannel, LaneProfile, Medium};
+@@ -82,6 +84,8 @@ pub(crate) struct Runtime {
+     ),
+     /// Which peer and lane each outstanding read belongs to.
+     last_sample_micros: u64,
++    /// Handshakes running right now, so a flood of silent connections cannot pile up.
++    handshakes: Arc<AtomicUsize>,
+ }
+ 
+ impl Runtime {
+@@ -100,6 +104,7 @@ impl Runtime {
+             ready: mpsc::unbounded_channel(),
+             loaded: mpsc::unbounded_channel(),
+             last_sample_micros: 0,
++            handshakes: Arc::new(AtomicUsize::new(0)),
+         }
+     }
+ 
+@@ -132,6 +137,25 @@ impl Runtime {
+     // --- MARK: commands ---
+ 
+     fn on_command(&mut self, command: EngineCommand) {
++        // A device that is not yet trusted can neither be sent files nor answered.
++        let target = match &command {
++            EngineCommand::Offer { peer, .. }
++            | EngineCommand::Accept { peer, .. }
++            | EngineCommand::InviteLane { peer, .. }
++            | EngineCommand::Mark { peer, .. } => Some(*peer),
++            _ => None,
++        };
++        if let Some(device) = target
++            && self
++                .peers
++                .get(&device)
++                .is_some_and(|peer| peer.pending_link.is_some())
++        {
++            self.emit(EngineEvent::Diagnostic(Diagnostic::EngineFailed {
++                reason: EngineError::LinkPending(device).to_string(),
++            }));
++            return;
++        }
+         let outcome = match command {
+             EngineCommand::AttachLane {
+                 medium,
+@@ -140,6 +164,7 @@ impl Runtime {
+                 initiate,
+                 adopt,
+             } => self.attach_lane(medium, endpoint, channel, initiate, adopt),
++            EngineCommand::ConfirmLink { peer, accepted } => self.confirm_link(peer, accepted),
+             EngineCommand::Offer { peer, path } => self.offer(peer, &path),
+             EngineCommand::Accept { peer, transfer } => self.accept(peer, transfer),
+             EngineCommand::Decline {
+@@ -189,19 +214,43 @@ impl Runtime {
+             return self.start_lane(adopted.peer, adopted.lane, medium, endpoint, *channel);
+         }
+ 
++        let running = Arc::clone(&self.handshakes);
++        if running.fetch_add(1, Ordering::AcqRel) >= self.config.max_concurrent_handshakes {
++            running.fetch_sub(1, Ordering::AcqRel);
++            self.emit(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
++                medium,
++                endpoint,
++                reason: "too many handshakes in progress".to_owned(),
++            }));
++            return Ok(());
++        }
+         let identity = self.config.identity.clone();
+         let ready = self.ready.0.clone();
++        let deadline = Duration::from_millis(self.config.handshake_timeout_millis.max(1));
+         let mut channel = channel;
+         tokio::spawn(async move {
+-            let message = match handshake::perform(&mut channel, &identity, initiate, None).await {
+-                Ok(outcome) => LaneReady::Handshaken {
++            // A peer that connects and then says nothing would otherwise hold this slot, and the
++            // platform's wait for a link, forever.
++            let result = tokio::time::timeout(
++                deadline,
++                handshake::perform(&mut channel, &identity, initiate, None),
++            )
++            .await;
++            running.fetch_sub(1, Ordering::AcqRel);
++            let message = match result {
++                Err(_) => LaneReady::Failed {
++                    medium,
++                    endpoint,
++                    reason: "the handshake timed out".to_owned(),
++                },
++                Ok(Ok(outcome)) => LaneReady::Handshaken {
+                     channel,
+                     outcome: Box::new(outcome),
+                     medium,
+                     endpoint,
+                     initiate,
+                 },
+-                Err(error) => LaneReady::Failed {
++                Ok(Err(error)) => LaneReady::Failed {
+                     medium,
+                     endpoint,
+                     reason: error.to_string(),
+@@ -251,25 +300,62 @@ impl Runtime {
+     ) -> Result<(), EngineError> {
+         let device = outcome.peer;
+         let remembered = self.config.links.load(&device)?;
++        if let Some(record) = remembered.as_ref()
++            && record.public_key != outcome.peer_public_key
++        {
++            return Err(crate::link::PairingError::WrongPeer.into());
++        }
+         let capabilities = remembered
+             .as_ref()
+             .map(|record| record.capabilities)
+             .unwrap_or(self.config.capabilities);
+ 
+-        // A fresh pairing yields a link secret; keep the one already stored so the discovery
+-        // beacons a peer is already listening for do not change under it.
+-        if let Some(secret) = outcome.link_secret.clone()
+-            && remembered.is_none()
+-        {
+-            let name = self.config.device_name.clone();
++        // A device already in the store proved it holds the stored key, so it is trusted as
++        // before. A new one is trusted only once a person compares the code, unless the platform
++        // has said it authenticates peers itself.
++        let mut pending = None;
++        if remembered.is_none() {
++            // The handshake carries nothing about the peer, so its name stays empty rather than
++            // borrowing this device's.
++            let secret = outcome
++                .link_secret
++                .clone()
++                .ok_or(crate::link::PairingError::Unfinished)?;
+             let record = LinkRecord::new(
+                 outcome.peer_public_key,
+-                name,
++                String::new(),
+                 self.config.device_class,
+                 capabilities,
+                 secret,
+             );
+-            self.config.links.store(&record)?;
++            match self.config.link_policy {
++                LinkPolicy::AcceptAll => self.config.links.store(&record)?,
++                LinkPolicy::Confirm => {
++                    let waiting = self
++                        .peers
++                        .values()
++                        .filter(|peer| peer.pending_link.is_some())
++                        .count();
++                    if waiting >= self.config.max_pending_links {
++                        drop(channel);
++                        self.emit(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
++                            medium,
++                            endpoint,
++                            reason: "too many devices are waiting to be confirmed".to_owned(),
++                        }));
++                        return Ok(());
++                    }
++                    pending = Some(PendingLink {
++                        record,
++                        since_micros: self.now_micros(),
++                        held: Vec::new(),
++                    });
++                }
++            }
++        }
++
++        if let Some(previous) = self.peers.remove(&device) {
++            Self::discard_peer(previous);
+         }
+ 
+         let mut session = Session::new(
+@@ -279,7 +365,9 @@ impl Runtime {
+             self.config.capabilities,
+             capabilities,
+         );
+-        session.signal(SessionSignal::Linked)?;
++        if pending.is_none() {
++            session.signal(SessionSignal::Linked)?;
++        }
+         if initiate {
+             let lane = session.register_lane(LaneProfile::of(medium))?;
+             debug_assert_eq!(lane, FIRST_LANE);
+@@ -292,6 +380,7 @@ impl Runtime {
+         setup.begin("session", self.now_micros());
+         setup.end("session", self.now_micros());
+ 
++        let waiting = pending.is_some();
+         self.peers.insert(
+             device,
+             PeerState {
+@@ -304,6 +393,7 @@ impl Runtime {
+                 setup,
+                 timeline: Timeline::default(),
+                 allocates_lanes: initiate,
++                pending_link: pending,
+             },
+         );
+ 
+@@ -312,11 +402,71 @@ impl Runtime {
+             suite,
+             aes_hardware: has_aes_hardware(),
+         }));
++        // The lane starts either way, so keepalives flow and the peer's early frames are held
++        // rather than lost while a person reads the code.
++        self.start_lane(device, FIRST_LANE, medium, endpoint, channel)?;
++        if waiting {
++            self.emit(EngineEvent::LinkRequested {
++                device,
++                code: outcome.verification_code,
++            });
++        } else {
++            self.emit(EngineEvent::LinkSettled {
++                device,
++                accepted: true,
++            });
++        }
++        Ok(())
++    }
++
++    /// The person's answer for a device waiting on its code.
++    fn confirm_link(&mut self, device: DeviceId, accepted: bool) -> Result<(), EngineError> {
++        let peer = self
++            .peers
++            .get_mut(&device)
++            .ok_or(EngineError::UnknownPeer(device))?;
++        let Some(pending) = peer.pending_link.take() else {
++            // Already trusted; nothing to answer.
++            return Ok(());
++        };
++        if !accepted {
++            if let Some(peer) = self.peers.remove(&device) {
++                Self::discard_peer(peer);
++            }
++            self.emit(EngineEvent::LinkSettled {
++                device,
++                accepted: false,
++            });
++            return Ok(());
++        }
++        if let Err(error) = self.config.links.store(&pending.record) {
++            if let Some(peer) = self.peers.remove(&device) {
++                Self::discard_peer(peer);
++            }
++            return Err(error.into());
++        }
++        peer.session.signal(SessionSignal::Linked)?;
++        let _ = peer.session.signal(SessionSignal::LaneAvailable);
+         self.emit(EngineEvent::LinkSettled {
+             device,
+             accepted: true,
+         });
+-        self.start_lane(device, FIRST_LANE, medium, endpoint, channel)
++        for (lane, kind) in pending.held {
++            self.on_inbound(Inbound { device, lane, kind });
++        }
++        Ok(())
++    }
++
++    /// Closes every lane of a peer and removes any part file it left.
++    fn discard_peer(peer: PeerState) {
++        for handle in peer.lanes.values() {
++            handle.send_priority(Outbound::Close);
++        }
++        if let Some(inbound) = peer.inbound
++            && let Some(part) = inbound.part_path
++        {
++            receive_file::discard(&part);
++        }
+     }
+ 
+     /// Splits a lane between its two tasks and starts them.
+@@ -374,6 +524,7 @@ impl Runtime {
+                 pending_ping: None,
+                 next_nonce: 1,
+                 last_ping_micros: 0,
++                last_echo_micros: None,
+             },
+         );
+         if let Some(transfer) = peer.outbound.as_mut() {
+@@ -489,17 +640,44 @@ impl Runtime {
+             .ok_or(EngineError::UnknownPeer(device))?;
+         let inbound = peer
+             .inbound
+-            .as_ref()
++            .as_mut()
+             .filter(|inbound| inbound.id == transfer)
+             .ok_or(EngineError::NoTransfer(device))?;
+-        let _ = inbound;
++        if inbound.accepted {
++            return Ok(());
++        }
++        // Only now does anything touch the disk: a fresh hidden part file that cannot follow a
++        // symlink or replace an existing file, sized once the person has agreed.
++        let (file, part) = receive_file::create_part(
++            &self.config.destination,
++            &inbound.safe_name,
++            transfer.as_u32(),
++        )?;
++        if let Err(error) = reserve(&file, inbound.layout.total_len()) {
++            receive_file::discard(&part);
++            return Err(error.into());
++        }
++        if !supports_positional_write(&file) {
++            let _ = self.events.send(EngineEvent::Diagnostic(
++                Diagnostic::PositionalWritesUnavailable {
++                    entry: inbound.safe_name.clone(),
++                },
++            ));
++        }
++        inbound.destination = Some(Arc::new(file));
++        inbound.part_path = Some(part);
++        inbound.accepted = true;
+         Self::send_control(
+             peer,
+             &ControlMessage::TransferAccept {
+                 transfer,
+                 resume: None,
+             },
+-        )
++        )?;
++        let now = self.config.clock.now_micros();
++        // A single-chunk payload carries no tree, so the sender may start straight away.
++        Self::finish_tree_if_complete(peer, now)?;
++        self.finish_empty_inbound(device)
+     }
+ 
+     fn end_transfer(
+@@ -519,9 +697,8 @@ impl Runtime {
+             ControlMessage::TransferDecline { transfer, reason }
+         };
+         Self::send_control(peer, &message)?;
+-        peer.inbound = None;
++        Self::drop_inbound(peer);
+         peer.outbound = None;
+-        *sink_slot(&peer.sink) = None;
+         self.emit(EngineEvent::TransferFinished {
+             device,
+             outcome: if started {
+@@ -611,6 +788,87 @@ fn build_tree(
+     Ok((values, root))
+ }
+ 
++impl Runtime {
++    /// Forgets the transfer being received and removes its unfinished part file.
++    fn drop_inbound(peer: &mut PeerState) {
++        if let Some(inbound) = peer.inbound.take()
++            && let Some(part) = inbound.part_path
++        {
++            receive_file::discard(&part);
++        }
++        *sink_slot(&peer.sink) = None;
++    }
++
++    /// Gives a fully verified part file its final name and reports the transfer finished.
++    fn complete_inbound(
++        peer: &mut PeerState,
++        device: DeviceId,
++        config: &EngineConfig,
++        starvations: u64,
++        events: &mpsc::UnboundedSender<EngineEvent>,
++    ) {
++        let report = Self::build_report(
++            peer,
++            TransferRole::Receiving,
++            config.clock.now_micros(),
++            config,
++            starvations,
++        );
++        *sink_slot(&peer.sink) = None;
++        let installed = peer.inbound.take().and_then(|inbound| {
++            let part = inbound.part_path?;
++            Some(
++                receive_file::install(&part, &config.destination, &inbound.safe_name)
++                    .inspect_err(|_| receive_file::discard(&part)),
++            )
++        });
++        let _ = peer.session.signal(SessionSignal::TransferFinished);
++        if let Some(Err(error)) = installed {
++            let _ = events.send(EngineEvent::Diagnostic(Diagnostic::EngineFailed {
++                reason: format!("the received file could not be named: {error}"),
++            }));
++            let _ = events.send(EngineEvent::TransferFinished {
++                device,
++                outcome: TransferOutcome::Cancelled,
++            });
++            return;
++        }
++        let _ = events.send(EngineEvent::TransferFinished {
++            device,
++            outcome: TransferOutcome::Completed,
++        });
++        let _ = events.send(EngineEvent::TransferReport {
++            device,
++            report: Box::new(report),
++        });
++    }
++
++    /// An empty file has no chunks, so nothing would ever arrive to finish it.
++    fn finish_empty_inbound(&mut self, device: DeviceId) -> Result<(), EngineError> {
++        let events = self.events.clone();
++        let starvations = self.pool.starvations();
++        let Some(peer) = self.peers.get_mut(&device) else {
++            return Ok(());
++        };
++        let Some(inbound) = peer.inbound.as_ref() else {
++            return Ok(());
++        };
++        if !inbound.ready || inbound.layout.count() != 0 {
++            return Ok(());
++        }
++        if inbound.root != blake3::hash(&[]) {
++            Self::drop_inbound(peer);
++            let _ = events.send(EngineEvent::TransferFinished {
++                device,
++                outcome: TransferOutcome::Cancelled,
++            });
++            return Err(crate::transfer::TransferError::RootMismatch.into());
++        }
++        Self::complete_inbound(peer, device, &self.config, starvations, &events);
++        Ok(())
++    }
++}
++
+ fn sink_slot(sink: &SharedSink) -> std::sync::MutexGuard<'_, Option<Arc<InboundSink>>> {
+     match sink.lock() {
+         Ok(guard) => guard,
+@@ -623,6 +881,24 @@ impl Runtime {
+ 
+     fn on_inbound(&mut self, event: Inbound) {
+         let Inbound { device, lane, kind } = event;
++        // Until a person confirms a new device, only keepalives and lane closures are acted on.
++        // Its control frames are held for replay; chunks and acks belong to nothing yet.
++        if let Some(pending) = self
++            .peers
++            .get_mut(&device)
++            .and_then(|peer| peer.pending_link.as_mut())
++        {
++            match kind {
++                InboundKind::KeepAlive { .. } | InboundKind::Closed { .. } => {}
++                InboundKind::Control(_) | InboundKind::Platform(_) => {
++                    if pending.held.len() < PendingLink::MAX_HELD {
++                        pending.held.push((lane, kind));
++                    }
++                    return;
++                }
++                InboundKind::Chunk { .. } | InboundKind::Ack(_) | InboundKind::Report => return,
++            }
++        }
+         let result = match kind {
+             InboundKind::Chunk {
+                 transfer,
+@@ -701,24 +977,7 @@ impl Runtime {
+             });
+         }
+         if inbound.bitmap.is_complete() {
+-            let report = Self::build_report(
+-                peer,
+-                TransferRole::Receiving,
+-                self.config.clock.now_micros(),
+-                &self.config,
+-                self.pool.starvations(),
+-            );
+-            peer.inbound = None;
+-            *sink_slot(&peer.sink) = None;
+-            let _ = peer.session.signal(SessionSignal::TransferFinished);
+-            let _ = events.send(EngineEvent::TransferFinished {
+-                device,
+-                outcome: TransferOutcome::Completed,
+-            });
+-            let _ = events.send(EngineEvent::TransferReport {
+-                device,
+-                report: Box::new(report),
+-            });
++            Self::complete_inbound(peer, device, &self.config, self.pool.starvations(), &events);
+         }
+         Ok(())
+     }
+@@ -741,11 +1000,25 @@ impl Runtime {
+                 {
+                     outbound.ready = true;
+                     peer.setup.end("chunk map", self.config.clock.now_micros());
++                    // An empty file has nothing to acknowledge, so it is done the moment the
++                    // receiver is ready for it.
++                    if outbound.scheduler.is_complete() {
++                        self.finish_outbound(device);
++                    }
+                 }
+                 Ok(())
+             }
+             ControlMessage::ChunkMap(page) => self.on_chunk_map(device, &page),
+             ControlMessage::LaneInvite(invite) => {
++                // Only the end that allocates lane identifiers may invite; the other end's
++                // invitation would name a lane and endpoint nobody reserved.
++                if self
++                    .peers
++                    .get(&device)
++                    .is_none_or(|peer| peer.allocates_lanes)
++                {
++                    return Ok(());
++                }
+                 self.emit(EngineEvent::LaneInvited {
+                     device,
+                     lane: invite.lane,
+@@ -765,8 +1038,7 @@ impl Runtime {
+                 let events = self.events.clone();
+                 if let Some(peer) = self.peers.get_mut(&device) {
+                     peer.outbound = None;
+-                    peer.inbound = None;
+-                    *sink_slot(&peer.sink) = None;
++                    Self::drop_inbound(peer);
+                 }
+                 let _ = events.send(EngineEvent::TransferFinished {
+                     device,
+@@ -784,35 +1056,28 @@ impl Runtime {
+         manifest: Manifest,
+     ) -> Result<(), EngineError> {
+         let now = self.config.clock.now_micros();
+-        let entry = manifest
+-            .entries()
+-            .first()
+-            .ok_or(EngineError::NoTransfer(device))?;
+-        let layout = entry.layout()?;
+-        let path = self.config.destination.join(entry.name());
+-        if let Some(parent) = path.parent() {
+-            std::fs::create_dir_all(parent)?;
+-        }
+-        let file = File::options()
+-            .create(true)
+-            .truncate(true)
+-            .read(true)
+-            .write(true)
+-            .open(&path)?;
+-        reserve(&file, entry.len())?;
+-        if !supports_positional_write(&file) {
+-            self.emit(EngineEvent::Diagnostic(
+-                Diagnostic::PositionalWritesUnavailable {
+-                    entry: entry.name().to_owned(),
+-                },
+-            ));
+-        }
+-
++        let max_receive = self.config.max_receive_bytes;
+         let events = self.events.clone();
+         let peer = self
+             .peers
+             .get_mut(&device)
+             .ok_or(EngineError::UnknownPeer(device))?;
++        let decline = |peer: &PeerState, reason| {
++            Self::send_control(peer, &ControlMessage::TransferDecline { transfer, reason })
++        };
++        let Some(entry) = manifest.entries().first() else {
++            return decline(peer, EndReason::Unsupported);
++        };
++        // One transfer at a time each way; a second offer does not replace the first.
++        if peer.inbound.is_some() {
++            return decline(peer, EndReason::Busy);
++        }
++        if entry.len() > max_receive {
++            return decline(peer, EndReason::NotEnoughSpace);
++        }
++        let layout = entry.layout()?;
++
++        // Nothing touches the disk here. The file is created only when this end accepts.
+         peer.inbound = Some(InboundTransfer {
+             id: transfer,
+             layout,
+@@ -821,8 +1086,11 @@ impl Runtime {
+             root: *entry.root(),
+             chaining_values: Vec::new(),
+             pages: std::collections::BTreeSet::new(),
+-            destination: Arc::new(file),
++            destination: None,
++            part_path: None,
++            safe_name: receive_file::safe_file_name(entry.name()),
+             started_micros: now,
++            accepted: false,
+             ready: false,
+         });
+         peer.setup.begin("chunk map", now);
+@@ -831,8 +1099,7 @@ impl Runtime {
+             transfer,
+             manifest,
+         });
+-        // A single-chunk payload carries no tree, so there is nothing to wait for.
+-        Self::finish_tree_if_complete(peer, now)
++        Ok(())
+     }
+ 
+     /// The peer agreed. Send it the verification tree before any chunk.
+@@ -861,10 +1128,16 @@ impl Runtime {
+             .peers
+             .get_mut(&device)
+             .ok_or(EngineError::UnknownPeer(device))?;
+-        let Some(inbound) = peer.inbound.as_mut().filter(|it| it.id == page.transfer) else {
++        let Some(inbound) = peer
++            .inbound
++            .as_mut()
++            .filter(|it| it.id == page.transfer && it.accepted)
++        else {
+             return Ok(());
+         };
+-        inbound.absorb_page(page.first.as_u32(), &page.chaining_values);
++        if !inbound.absorb_page(page.first.as_u32(), &page.chaining_values) {
++            return Ok(());
++        }
+         Self::finish_tree_if_complete(peer, now)
+     }
+ 
+@@ -876,9 +1149,12 @@ impl Runtime {
+         let Some(inbound) = peer.inbound.as_mut() else {
+             return Ok(());
+         };
+-        if inbound.ready || !inbound.tree_is_complete() {
++        if inbound.ready || !inbound.accepted || !inbound.tree_is_complete() {
+             return Ok(());
+         }
++        let Some(destination) = inbound.destination.clone() else {
++            return Ok(());
++        };
+         let verifier = ChunkVerifier::new(
+             inbound.root,
+             inbound.layout,
+@@ -889,7 +1165,7 @@ impl Runtime {
+         *sink_slot(&peer.sink) = Some(Arc::new(InboundSink {
+             transfer,
+             verifier: Arc::new(verifier),
+-            destination: Arc::clone(&inbound.destination),
++            destination,
+             started_micros: now,
+         }));
+         peer.setup.end("chunk map", now);
+@@ -899,7 +1175,6 @@ impl Runtime {
+ 
+     fn on_ack(&mut self, device: DeviceId, ack: &ChunkAck) -> Result<(), EngineError> {
+         let now = self.config.clock.now_millis();
+-        let events = self.events.clone();
+         let Some(peer) = self.peers.get_mut(&device) else {
+             return Ok(());
+         };
+@@ -912,27 +1187,35 @@ impl Runtime {
+                 .on_delivered(delivery.index, delivery.lane, now);
+         }
+         if outbound.scheduler.is_complete() {
+-            let report = Self::build_report(
+-                peer,
+-                TransferRole::Sending,
+-                self.config.clock.now_micros(),
+-                &self.config,
+-                self.pool.starvations(),
+-            );
+-            peer.outbound = None;
+-            let _ = peer.session.signal(SessionSignal::TransferFinished);
+-            let _ = events.send(EngineEvent::TransferFinished {
+-                device,
+-                outcome: TransferOutcome::Completed,
+-            });
+-            let _ = events.send(EngineEvent::TransferReport {
+-                device,
+-                report: Box::new(report),
+-            });
++            self.finish_outbound(device);
+         }
+         Ok(())
+     }
+ 
++    /// Reports a transfer this end sent as finished.
++    fn finish_outbound(&mut self, device: DeviceId) {
++        let Some(peer) = self.peers.get_mut(&device) else {
++            return;
++        };
++        let report = Self::build_report(
++            peer,
++            TransferRole::Sending,
++            self.config.clock.now_micros(),
++            &self.config,
++            self.pool.starvations(),
++        );
++        peer.outbound = None;
++        let _ = peer.session.signal(SessionSignal::TransferFinished);
++        let _ = self.events.send(EngineEvent::TransferFinished {
++            device,
++            outcome: TransferOutcome::Completed,
++        });
++        let _ = self.events.send(EngineEvent::TransferReport {
++            device,
++            report: Box::new(report),
++        });
++    }
++
+     fn on_keepalive(
+         &mut self,
+         device: DeviceId,
+@@ -947,6 +1230,20 @@ impl Runtime {
+             return Ok(());
+         };
+         if !keepalive.is_echo {
++            // A real peer pings about once per keepalive interval. Answering faster than a
++            // quarter of that only feeds a peer that sends pings and never reads the replies.
++            let gap = self
++                .config
++                .keepalive_interval_millis
++                .saturating_mul(250)
++                .max(50_000);
++            if handle
++                .last_echo_micros
++                .is_some_and(|last| at_micros.saturating_sub(last) < gap)
++            {
++                return Ok(());
++            }
++            handle.last_echo_micros = Some(at_micros);
+             handle.send_priority(Outbound::Frame {
+                 kind: FrameKind::KeepAlive,
+                 body: keepalive.echo().to_bytes().to_vec(),
+@@ -989,7 +1286,17 @@ impl Runtime {
+         if peer.lanes.is_empty() {
+             let _ = peer.session.signal(SessionSignal::AllLanesLost);
+         }
++        let abandoned_link = peer.lanes.is_empty() && peer.pending_link.is_some();
+         let _ = events.send(EngineEvent::LaneClosed { device, lane });
++        if abandoned_link {
++            if let Some(peer) = self.peers.remove(&device) {
++                Self::discard_peer(peer);
++            }
++            let _ = events.send(EngineEvent::LinkSettled {
++                device,
++                accepted: false,
++            });
++        }
+         if let Some(reason) = reason {
+             let _ = events.send(EngineEvent::Diagnostic(Diagnostic::LaneFailed {
+                 medium: Medium::Loopback,
+@@ -1123,6 +1430,23 @@ impl Runtime {
+ 
+     fn on_tick(&mut self) {
+         let now_micros = self.config.clock.now_micros();
++        let confirm_window = self
++            .config
++            .link_confirm_timeout_millis
++            .saturating_mul(1_000);
++        let expired: Vec<DeviceId> = self
++            .peers
++            .iter()
++            .filter(|(_, peer)| {
++                peer.pending_link.as_ref().is_some_and(|pending| {
++                    now_micros.saturating_sub(pending.since_micros) >= confirm_window
++                })
++            })
++            .map(|(device, _)| *device)
++            .collect();
++        for device in expired {
++            let _ = self.confirm_link(device, false);
++        }
+         let keepalive_gap = self.config.keepalive_interval_millis.saturating_mul(1_000);
+         let events = self.events.clone();
+ 
+diff --git a/src/engine/tests.rs b/src/engine/tests.rs
+index 2cd4575..a0d3778 100644
+--- a/src/engine/tests.rs
++++ b/src/engine/tests.rs
+@@ -205,9 +205,18 @@ fn join(rig: &Rig, medium: Medium, label: &str, adopt: Option<(DeviceId, DeviceI
+         .unwrap();
+ }
+ 
+-async fn wait_for_link(events: &mut EngineEvents) -> DeviceId {
++/// Waits for the link, answering yes when the engine asks a person to compare the code.
++async fn wait_for_link(engine: &Engine, events: &mut EngineEvents) -> DeviceId {
+     loop {
+         match events.next().await.expect("engine stopped") {
++            EngineEvent::LinkRequested { device, .. } => {
++                engine
++                    .send(EngineCommand::ConfirmLink {
++                        peer: device,
++                        accepted: true,
++                    })
++                    .unwrap();
++            }
+             EngineEvent::LinkSettled { device, accepted } => {
+                 assert!(accepted);
+                 return device;
+@@ -245,8 +254,8 @@ async fn two_engines_pair_over_a_single_lane() {
+     let payload = payload_of(4096);
+     let mut rig = rig(&payload);
+     join(&rig, Medium::WifiInfra, "0", None);
+-    let peer_of_sender = wait_for_link(&mut rig.sender_events).await;
+-    let peer_of_receiver = wait_for_link(&mut rig.receiver_events).await;
++    let peer_of_sender = wait_for_link(&rig.sender, &mut rig.sender_events).await;
++    let peer_of_receiver = wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
+     assert_ne!(peer_of_sender, peer_of_receiver);
+ }
+ 
+@@ -262,8 +271,8 @@ async fn transfer_over_reporting(
+ ) -> crate::metrics::TransferReport {
+     let mut rig = rig(&payload);
+     join(&rig, MEDIUMS[0], "0", None);
+-    let receiver_peer = wait_for_link(&mut rig.sender_events).await;
+-    let sender_peer = wait_for_link(&mut rig.receiver_events).await;
++    let receiver_peer = wait_for_link(&rig.sender, &mut rig.sender_events).await;
++    let sender_peer = wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
+ 
+     // Later mediums join the session the first one established, at identifiers the initiator
+     // chooses. Both ends numbering independently is what breaks when the hardware comes up in a
+@@ -404,8 +413,8 @@ async fn a_single_bluetooth_lane_carries_a_whole_payload() {
+     let payload = payload_of(8 * CHUNK_LEN as usize);
+     let mut rig = rig(&payload);
+     join(&rig, Medium::BluetoothClassic, "0", None);
+-    let receiver_peer = wait_for_link(&mut rig.sender_events).await;
+-    wait_for_link(&mut rig.receiver_events).await;
++    let receiver_peer = wait_for_link(&rig.sender, &mut rig.sender_events).await;
++    wait_for_link(&rig.receiver, &mut rig.receiver_events).await;
+ 
+     rig.sender
+         .send(EngineCommand::Offer {
+@@ -444,3 +453,9 @@ async fn a_single_bluetooth_lane_carries_a_whole_payload() {
+     let landed = std::fs::read(rig.destination.join("payload.bin")).unwrap();
+     assert_eq!(landed, payload);
+ }
++
++/// An empty file has no chunks, so neither end ever saw the event that finished a transfer.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn an_empty_file_finishes_on_both_ends() {
++    transfer_over(1, Vec::new()).await;
++}
+diff --git a/src/link/pairing.rs b/src/link/pairing.rs
+index e6ef436..bbef01a 100644
+--- a/src/link/pairing.rs
++++ b/src/link/pairing.rs
+@@ -29,6 +29,8 @@ pub struct HandshakeOutcome {
+     /// makes overwriting the stored secret impossible rather than merely inadvisable.
+     pub link_secret: Option<LinkSecret>,
+     pub direction: Direction,
++    /// The code a person compares on both screens before a first link is trusted.
++    pub verification_code: VerificationCode,
+ }
+ 
+ /// Drives a Noise handshake to completion.
+@@ -136,9 +138,15 @@ impl Handshake {
+ 
+     pub fn read_message(&mut self, message: &[u8]) -> Result<(), PairingError> {
+         let mut payload = [0u8; Self::MAX_MESSAGE_LEN];
+-        self.state
++        let len = self
++            .state
+             .read_message(message, &mut payload)
+             .map_err(|_| PairingError::Rejected)?;
++        // Every message of this protocol carries an empty payload. Refusing anything else takes
++        // away the free bytes a relay would vary to grind both screens onto the same code.
++        if len != 0 {
++            return Err(PairingError::Rejected);
++        }
+         Ok(())
+     }
+ 
+@@ -176,6 +184,7 @@ impl Handshake {
+             return Err(PairingError::Unfinished);
+         }
+         let peer_public_key = self.peer_public_key().ok_or(PairingError::Unfinished)?;
++        let verification_code = self.verification_code();
+         let transcript = self.state.get_handshake_hash().to_vec();
+         let (first, second) = self.state.dangerously_get_raw_split();
+ 
+@@ -197,6 +206,7 @@ impl Handshake {
+             session_secret: SessionSecret::from_bytes(*session.finalize().as_bytes()),
+             link_secret,
+             direction: self.direction,
++            verification_code,
+         })
+     }
+ }
+diff --git a/src/link/tests.rs b/src/link/tests.rs
+index ab2f469..f6c550a 100644
+--- a/src/link/tests.rs
++++ b/src/link/tests.rs
+@@ -268,3 +268,23 @@ fn a_link_record_derives_its_device_id_from_the_key_it_stores() {
+     assert_eq!(record.device, identity.device_id());
+     assert_eq!(format!("{:?}", record.secret), "LinkSecret(redacted)");
+ }
++
++#[test]
++fn a_handshake_message_carrying_a_payload_is_rejected() {
++    // Every message of this protocol is empty. A relay that could add bytes would vary them to
++    // grind both screens onto the same verification code.
++    let initiator_identity = generate_identity().unwrap();
++    let responder_identity = generate_identity().unwrap();
++    let mut initiator = snow::Builder::new("Noise_XX_25519_ChaChaPoly_BLAKE2s".parse().unwrap())
++        .local_private_key(initiator_identity.secret_key())
++        .unwrap()
++        .build_initiator()
++        .unwrap();
++    let mut responder = Handshake::pair_responder(&responder_identity).unwrap();
++    let mut message = [0u8; Handshake::MAX_MESSAGE_LEN];
++    let len = initiator.write_message(b"grind me", &mut message).unwrap();
++    assert!(matches!(
++        responder.read_message(&message[..len]),
++        Err(PairingError::Rejected)
++    ));
++}
+diff --git a/tests/peer_safety.rs b/tests/peer_safety.rs
+new file mode 100644
+index 0000000..9c186d4
+--- /dev/null
++++ b/tests/peer_safety.rs
+@@ -0,0 +1,655 @@
++//! What a peer that has not been trusted, or a trusted peer that misbehaves, can and cannot do.
++//!
++//! The victim is the real engine. The other end speaks the wire protocol by hand with the
++//! crate's own public pieces (a Noise XX handshake, the lane key schedule and `LaneCipher`), so
++//! each test is exactly what a hostile device on the same network could send.
++
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::cast_possible_truncation
++)]
++
++use std::collections::BTreeMap;
++use std::path::PathBuf;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use ffsp_protocol::control::{ChunkMapPage, ControlMessage, TransferId};
++use ffsp_protocol::crypto::{CipherSuite, Direction, LaneCipher};
++use ffsp_protocol::device::{Capabilities, DeviceId};
++use ffsp_protocol::engine::{
++    Diagnostic, Engine, EngineCommand, EngineConfig, EngineEvent, EngineEvents, TransferOutcome,
++    start,
++};
++use ffsp_protocol::link::{Handshake, LinkRecord, LinkStore, LinkStoreError, generate_identity};
++use ffsp_protocol::medium::{LaneChannel, Medium, loopback_channel_pair};
++use ffsp_protocol::transfer::{ChunkLayout, FileEntry, Manifest, chaining_values_of};
++use ffsp_protocol::wire::{
++    ChunkIndex, FrameHeader, FrameKind, LaneId, SequenceNumber, TAG_LEN, chunk_header_bytes,
++};
++
++#[derive(Debug, Default)]
++struct MemoryLinks(Mutex<BTreeMap<DeviceId, LinkRecord>>);
++
++impl MemoryLinks {
++    fn count(&self) -> usize {
++        self.0.lock().unwrap().len()
++    }
++}
++
++impl LinkStore for MemoryLinks {
++    fn load(&self, device: &DeviceId) -> Result<Option<LinkRecord>, LinkStoreError> {
++        Ok(self.0.lock().unwrap().get(device).cloned())
++    }
++    fn store(&self, record: &LinkRecord) -> Result<(), LinkStoreError> {
++        self.0.lock().unwrap().insert(record.device, record.clone());
++        Ok(())
++    }
++    fn remove(&self, device: &DeviceId) -> Result<(), LinkStoreError> {
++        self.0.lock().unwrap().remove(device);
++        Ok(())
++    }
++    fn all(&self) -> Result<Vec<LinkRecord>, LinkStoreError> {
++        Ok(self.0.lock().unwrap().values().cloned().collect())
++    }
++}
++
++fn scratch(name: &str) -> PathBuf {
++    let path = std::env::temp_dir().join(format!("ffsp-safety-{}-{name}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&path);
++    std::fs::create_dir_all(&path).unwrap();
++    path
++}
++
++/// Every file in a directory, hidden ones included, sorted.
++fn listing(directory: &PathBuf) -> Vec<String> {
++    let mut names: Vec<String> = std::fs::read_dir(directory)
++        .unwrap()
++        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
++        .collect();
++    names.sort();
++    names
++}
++
++/// A peer holding one keyed lane to the victim.
++struct Peer {
++    device: DeviceId,
++    channel: LaneChannel,
++    out: LaneCipher,
++    inc: LaneCipher,
++}
++
++impl Peer {
++    async fn send(&mut self, kind: FrameKind, body: Vec<u8>) {
++        let mut body = body;
++        let header = self.out.seal(kind, &mut body).unwrap();
++        let (tx, _) = self.channel.halves_mut();
++        tx.send_frame(&header, &body).await.unwrap();
++    }
++
++    async fn control(&mut self, message: &ControlMessage) {
++        self.send(FrameKind::Control, message.to_bytes().unwrap())
++            .await;
++    }
++
++    /// The next control message from the victim within `secs`, skipping keepalives.
++    async fn next_control(&mut self, secs: u64) -> Option<ControlMessage> {
++        let mut frame = vec![0u8; 2 << 20];
++        tokio::time::timeout(Duration::from_secs(secs), async {
++            loop {
++                let (_, rx) = self.channel.halves_mut();
++                let len = rx.recv_frame(&mut frame).await.ok()?;
++                let header = FrameHeader::parse(&frame[..8]).unwrap();
++                let mut sealed = frame[8..len].to_vec();
++                let body = self.inc.open(&header, &mut sealed).unwrap().to_vec();
++                if header.kind() == FrameKind::Control {
++                    return Some(ControlMessage::parse(&body).unwrap());
++                }
++            }
++        })
++        .await
++        .ok()
++        .flatten()
++    }
++
++    async fn offer(&mut self, name: &str, content: &[u8]) {
++        let entry =
++            FileEntry::new(name.into(), content.len() as u64, blake3::hash(content)).unwrap();
++        self.control(&ControlMessage::TransferOffer {
++            transfer: TransferId::new(1),
++            manifest: Manifest::new(vec![entry]),
++        })
++        .await;
++    }
++
++    async fn chunks(&mut self, content: &[u8]) {
++        for (index, chunk) in content.chunks(1 << 20).enumerate() {
++            let mut body = chunk_header_bytes(ChunkIndex::new(index as u32)).to_vec();
++            body.extend_from_slice(chunk);
++            self.send(FrameKind::Chunk, body).await;
++        }
++    }
++}
++
++/// Starts a victim engine, as fileshare-linux's listener does, and connects a never-seen peer.
++async fn victim_and_stranger(
++    destination: PathBuf,
++    links: Arc<MemoryLinks>,
++    tweak: impl FnOnce(EngineConfig) -> EngineConfig,
++) -> (Engine, EngineEvents, Peer) {
++    let config = tweak(EngineConfig::new(
++        generate_identity().unwrap(),
++        links,
++        destination,
++    ));
++    let (engine, events) = start(config);
++    let (victim_end, mut peer_end) = loopback_channel_pair(LaneId::new(1), 8 << 20);
++    engine
++        .send(EngineCommand::AttachLane {
++            medium: Medium::WifiInfra,
++            endpoint: "10.0.0.66:4000".into(),
++            channel: Box::new(victim_end),
++            initiate: true,
++            adopt: None,
++        })
++        .unwrap();
++
++    let me = generate_identity().unwrap();
++    let device = me.device_id();
++    let mut handshake = Handshake::pair_responder(&me).unwrap();
++    let mut buffer = vec![0u8; 2048];
++    let mut sequence = SequenceNumber::ZERO;
++    while !handshake.is_finished() {
++        if handshake.is_my_turn() {
++            let mut out = [0u8; Handshake::MAX_MESSAGE_LEN];
++            let len = handshake.write_message(&mut out).unwrap();
++            let header =
++                FrameHeader::new(FrameKind::Handshake, LaneId::HANDSHAKE, sequence, len).unwrap();
++            let mut body = out[..len].to_vec();
++            body.extend_from_slice(&[0u8; TAG_LEN]);
++            let (tx, _) = peer_end.halves_mut();
++            tx.send_frame(&header.to_bytes(), &body).await.unwrap();
++            sequence = sequence.wrapping_next();
++        } else {
++            let (_, rx) = peer_end.halves_mut();
++            rx.recv_frame(&mut buffer).await.unwrap();
++            let header = FrameHeader::parse(&buffer[..8]).unwrap();
++            handshake
++                .read_message(&buffer[8..8 + header.body_len()])
++                .unwrap();
++        }
++    }
++    let outcome = handshake.finish().unwrap();
++    let lane = LaneId::new(1);
++    let suite = CipherSuite::negotiate(Capabilities::empty(), Capabilities::empty());
++    let out = LaneCipher::new(
++        suite,
++        &outcome.session_secret.lane_key(Direction::Responder, lane),
++        lane,
++    );
++    let inc = LaneCipher::new(
++        suite,
++        &outcome.session_secret.lane_key(Direction::Initiator, lane),
++        lane,
++    );
++    (
++        engine,
++        events,
++        Peer {
++            device,
++            channel: peer_end,
++            out,
++            inc,
++        },
++    )
++}
++
++/// Collects events until `stop` says so or `secs` pass.
++async fn until(
++    events: &mut EngineEvents,
++    mut stop: impl FnMut(&EngineEvent) -> bool,
++    secs: u64,
++) -> Vec<EngineEvent> {
++    let mut seen = Vec::new();
++    let _ = tokio::time::timeout(Duration::from_secs(secs), async {
++        while let Some(event) = events.next().await {
++            let done = stop(&event);
++            seen.push(event);
++            if done {
++                break;
++            }
++        }
++    })
++    .await;
++    seen
++}
++
++/// Connects a stranger and says yes to its code, as a person would.
++async fn trusted_peer(destination: PathBuf) -> (Engine, EngineEvents, Peer) {
++    let (engine, mut events, peer) =
++        victim_and_stranger(destination, Arc::new(MemoryLinks::default()), |c| c).await;
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    assert!(
++        seen.iter().any(
++            |e| matches!(e, EngineEvent::LinkRequested { device, .. } if *device == peer.device)
++        )
++    );
++    engine
++        .send(EngineCommand::ConfirmLink {
++            peer: peer.device,
++            accepted: true,
++        })
++        .unwrap();
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkSettled { accepted: true, .. }),
++        5,
++    )
++    .await;
++    (engine, events, peer)
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_new_device_waits_for_its_code_and_is_not_stored_until_then() {
++    let links = Arc::new(MemoryLinks::default());
++    let (engine, mut events, peer) =
++        victim_and_stranger(scratch("code"), Arc::clone(&links), |c| c).await;
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    assert!(
++        seen.iter()
++            .any(|e| matches!(e, EngineEvent::LinkRequested { .. }))
++    );
++    assert!(
++        !seen
++            .iter()
++            .any(|e| matches!(e, EngineEvent::LinkSettled { .. })),
++        "a stranger was trusted before anyone compared the code"
++    );
++    assert_eq!(
++        links.count(),
++        0,
++        "a stranger was stored before confirmation"
++    );
++
++    engine
++        .send(EngineCommand::ConfirmLink {
++            peer: peer.device,
++            accepted: true,
++        })
++        .unwrap();
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkSettled { .. }),
++        5,
++    )
++    .await;
++    assert!(seen.contains(&EngineEvent::LinkSettled {
++        device: peer.device,
++        accepted: true
++    }));
++    assert_eq!(links.count(), 1);
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_refused_device_leaves_nothing_behind() {
++    let links = Arc::new(MemoryLinks::default());
++    let (engine, mut events, peer) =
++        victim_and_stranger(scratch("refuse"), Arc::clone(&links), |c| c).await;
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    engine
++        .send(EngineCommand::ConfirmLink {
++            peer: peer.device,
++            accepted: false,
++        })
++        .unwrap();
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkSettled { .. }),
++        5,
++    )
++    .await;
++    assert!(seen.contains(&EngineEvent::LinkSettled {
++        device: peer.device,
++        accepted: false
++    }));
++    assert_eq!(links.count(), 0);
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_unconfirmed_device_cannot_write_anything() {
++    let destination = scratch("unconfirmed");
++    std::fs::write(destination.join("keep.txt"), b"important").unwrap();
++    let (_engine, mut events, mut peer) =
++        victim_and_stranger(destination.clone(), Arc::new(MemoryLinks::default()), |c| c).await;
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    let content = b"stranger".to_vec();
++    peer.offer("keep.txt", &content).await;
++    peer.chunks(&content).await;
++    let seen = until(&mut events, |_| false, 2).await;
++    assert!(
++        !seen
++            .iter()
++            .any(|e| matches!(e, EngineEvent::TransferOffered { .. })),
++        "an offer from an unconfirmed device reached the platform"
++    );
++    assert_eq!(listing(&destination), vec!["keep.txt"]);
++    assert_eq!(
++        std::fs::read(destination.join("keep.txt")).unwrap(),
++        b"important"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_offer_held_during_confirmation_arrives_after_it() {
++    let (engine, mut events, mut peer) =
++        victim_and_stranger(scratch("held"), Arc::new(MemoryLinks::default()), |c| c).await;
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    // A phone that offers the moment its own handshake finishes must not lose the offer.
++    peer.offer("photo.jpg", b"pixels").await;
++    tokio::time::sleep(Duration::from_millis(200)).await;
++    engine
++        .send(EngineCommand::ConfirmLink {
++            peer: peer.device,
++            accepted: true,
++        })
++        .unwrap();
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::TransferOffered { .. }),
++        5,
++    )
++    .await;
++    assert!(
++        seen.iter()
++            .any(|e| matches!(e, EngineEvent::TransferOffered { .. }))
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_offer_alone_touches_nothing_on_disk() {
++    let destination = scratch("offer-only");
++    std::fs::write(destination.join("keys.txt"), b"important").unwrap();
++    let (_engine, mut events, mut peer) = trusted_peer(destination.clone()).await;
++
++    peer.offer("keys.txt", b"nope").await;
++    let content: Vec<u8> = (0..(3u32 << 20)).map(|i| (i % 251) as u8).collect();
++    let layout = ChunkLayout::new(content.len() as u64).unwrap();
++    // An unsolicited chunk map and chunks, before anyone said yes.
++    for page in ChunkMapPage::paginate(
++        TransferId::new(1),
++        &chaining_values_of(&content, &layout).unwrap(),
++    ) {
++        peer.control(&ControlMessage::ChunkMap(page)).await;
++    }
++    peer.chunks(b"nope").await;
++
++    let seen = until(&mut events, |_| false, 2).await;
++    assert!(
++        seen.iter()
++            .any(|e| matches!(e, EngineEvent::TransferOffered { .. }))
++    );
++    assert!(
++        !seen
++            .iter()
++            .any(|e| matches!(e, EngineEvent::TransferFinished { .. })),
++        "a transfer finished that nobody accepted"
++    );
++    assert!(
++        peer.next_control(1).await.is_none(),
++        "the victim told the sender to start without being asked"
++    );
++    assert_eq!(listing(&destination), vec!["keys.txt"]);
++    assert_eq!(
++        std::fs::read(destination.join("keys.txt")).unwrap(),
++        b"important"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_accepted_file_never_replaces_or_escapes() {
++    let destination = scratch("accepted");
++    let outside = scratch("accepted-outside");
++    std::fs::write(destination.join("thesis.txt"), b"three years of work").unwrap();
++    std::fs::write(outside.join("victim.conf"), b"original").unwrap();
++    std::os::unix::fs::symlink(outside.join("victim.conf"), destination.join("link.conf")).unwrap();
++
++    for (name, lands_as) in [
++        ("Projects/thesis.txt", "thesis (1).txt"),
++        ("link.conf", "link (1).conf"),
++        (".config/autostart/evil.desktop", "evil.desktop"),
++    ] {
++        let (engine, mut events, mut peer) = trusted_peer(destination.clone()).await;
++        let content = format!("from {name}").into_bytes();
++        peer.offer(name, &content).await;
++        until(
++            &mut events,
++            |e| matches!(e, EngineEvent::TransferOffered { .. }),
++            5,
++        )
++        .await;
++        engine
++            .send(EngineCommand::Accept {
++                peer: peer.device,
++                transfer: TransferId::new(1),
++            })
++            .unwrap();
++        assert!(matches!(
++            peer.next_control(5).await,
++            Some(ControlMessage::TransferAccept { .. })
++        ));
++        assert!(matches!(
++            peer.next_control(5).await,
++            Some(ControlMessage::TransferReady { .. })
++        ));
++        peer.chunks(&content).await;
++        let seen = until(
++            &mut events,
++            |e| matches!(e, EngineEvent::TransferFinished { .. }),
++            5,
++        )
++        .await;
++        assert!(
++            seen.iter().any(|e| matches!(
++                e,
++                EngineEvent::TransferFinished {
++                    outcome: TransferOutcome::Completed,
++                    ..
++                }
++            )),
++            "{name}: {seen:?}"
++        );
++        assert_eq!(
++            std::fs::read(destination.join(lands_as)).unwrap(),
++            content,
++            "{name}"
++        );
++    }
++
++    assert_eq!(
++        std::fs::read(destination.join("thesis.txt")).unwrap(),
++        b"three years of work"
++    );
++    assert_eq!(
++        std::fs::read(outside.join("victim.conf")).unwrap(),
++        b"original"
++    );
++    assert!(!destination.join(".config").exists());
++    assert!(
++        !listing(&destination)
++            .iter()
++            .any(|name| name.ends_with(".ffsp-part")),
++        "a part file was left behind"
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_oversized_offer_is_declined() {
++    let destination = scratch("oversized");
++    let (engine, mut events, mut peer) =
++        victim_and_stranger(destination.clone(), Arc::new(MemoryLinks::default()), |c| {
++            c.with_max_receive_bytes(1 << 20)
++        })
++        .await;
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkRequested { .. }),
++        5,
++    )
++    .await;
++    engine
++        .send(EngineCommand::ConfirmLink {
++            peer: peer.device,
++            accepted: true,
++        })
++        .unwrap();
++    let entry = FileEntry::new("huge.bin".into(), 4_000_000_000_000, blake3::hash(b"")).unwrap();
++    peer.control(&ControlMessage::TransferOffer {
++        transfer: TransferId::new(1),
++        manifest: Manifest::new(vec![entry]),
++    })
++    .await;
++    assert!(matches!(
++        peer.next_control(5).await,
++        Some(ControlMessage::TransferDecline { .. })
++    ));
++    assert!(listing(&destination).is_empty());
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_empty_file_finishes() {
++    let destination = scratch("empty");
++    let (engine, mut events, mut peer) = trusted_peer(destination.clone()).await;
++    peer.offer("empty.txt", b"").await;
++    until(
++        &mut events,
++        |e| matches!(e, EngineEvent::TransferOffered { .. }),
++        5,
++    )
++    .await;
++    engine
++        .send(EngineCommand::Accept {
++            peer: peer.device,
++            transfer: TransferId::new(1),
++        })
++        .unwrap();
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::TransferFinished { .. }),
++        5,
++    )
++    .await;
++    assert!(seen.iter().any(|e| matches!(
++        e,
++        EngineEvent::TransferFinished {
++            outcome: TransferOutcome::Completed,
++            ..
++        }
++    )));
++    assert_eq!(std::fs::read(destination.join("empty.txt")).unwrap(), b"");
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn tiny_frames_with_huge_counts_do_not_abort_the_process() {
++    for body in [
++        // TransferOffer naming four billion entries in nine bytes.
++        vec![1u8, 1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF],
++        // ChunkMap naming four billion chaining values.
++        vec![5u8, 1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF],
++    ] {
++        let (_engine, mut events, mut peer) = trusted_peer(scratch("tiny")).await;
++        peer.send(FrameKind::Control, body).await;
++        // Reaching the next line at all means the process is still alive; the lane is dropped.
++        let seen = until(
++            &mut events,
++            |e| matches!(e, EngineEvent::LaneClosed { .. }),
++            5,
++        )
++        .await;
++        assert!(
++            seen.iter()
++                .any(|e| matches!(e, EngineEvent::LaneClosed { .. }))
++        );
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_silent_connection_times_out() {
++    let mut config = EngineConfig::new(
++        generate_identity().unwrap(),
++        Arc::new(MemoryLinks::default()),
++        scratch("silent"),
++    );
++    config.handshake_timeout_millis = 300;
++    let (engine, mut events) = start(config);
++    let (victim_end, _silent) = loopback_channel_pair(LaneId::new(1), 4096);
++    engine
++        .send(EngineCommand::AttachLane {
++            medium: Medium::WifiInfra,
++            endpoint: "silent".into(),
++            channel: Box::new(victim_end),
++            initiate: true,
++            adopt: None,
++        })
++        .unwrap();
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::Diagnostic(Diagnostic::LaneFailed { .. })),
++        5,
++    )
++    .await;
++    assert!(
++        seen.iter()
++            .any(|e| matches!(e, EngineEvent::Diagnostic(Diagnostic::LaneFailed { reason, .. }) if reason.contains("timed out")))
++    );
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_unanswered_device_is_refused_after_the_wait() {
++    let links = Arc::new(MemoryLinks::default());
++    let (_engine, mut events, peer) =
++        victim_and_stranger(scratch("wait"), Arc::clone(&links), |c| {
++            let mut c = c;
++            c.link_confirm_timeout_millis = 300;
++            c
++        })
++        .await;
++    let seen = until(
++        &mut events,
++        |e| matches!(e, EngineEvent::LinkSettled { .. }),
++        5,
++    )
++    .await;
++    assert!(seen.contains(&EngineEvent::LinkSettled {
++        device: peer.device,
++        accepted: false
++    }));
++    assert_eq!(links.count(), 0);
++}
+-- 
+2.43.0
+

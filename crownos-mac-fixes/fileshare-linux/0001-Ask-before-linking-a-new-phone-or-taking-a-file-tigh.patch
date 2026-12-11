@@ -1,0 +1,1568 @@
+From cfe9ca94fcd0cf62e1233e3f739a6390e1380bbf Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 06:37:13 +0000
+Subject: [PATCH] Ask before linking a new phone or taking a file; tighten
+ Bluetooth pairing
+
+The rig accepted every device that could reach it and every file it was
+offered, and its Bluetooth agent said yes to any pairing for any service
+with the PIN 000000. With the engine now holding new devices until they are
+confirmed, the rig has to answer that question, so:
+
+- A new device is asked about on the terminal with its verification code
+  and full device id; with no terminal it is refused. --expect pins one
+  device and --trust-new-devices opts in to the old behaviour.
+- receive asks before taking each offer (--yes skips it) and passes
+  --max-size to the engine's receive cap.
+- The window shows the same questions with Allow and Refuse buttons
+  instead of accepting silently.
+- The Bluetooth agent is no longer the system default, uses a random
+  per-run PIN and passkey, authorizes only the rig's own service, and the
+  RFCOMM service now requires an authenticated link.
+- self-test, where both engines are in one process, uses AcceptAll.
+
+Also brings in the iPhone USB tether (ipheth) lane as a `usbnet` medium.
+
+Depends on the ffsp-protocol change that adds LinkPolicy, ConfirmLink and
+max_receive_bytes.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ README.md                                 |  16 ++
+ crates/ffsp-linux/src/medium/bluetooth.rs | 137 ++++++++--
+ crates/ffsp-linux/src/medium/tcp.rs       |  25 +-
+ crates/ffsp-linux/src/net.rs              |  40 ++-
+ crates/fileshare-linux/src/consent.rs     | 302 ++++++++++++++++++++++
+ crates/fileshare-linux/src/doctor.rs      |   9 +-
+ crates/fileshare-linux/src/main.rs        |  82 +++++-
+ crates/fileshare-linux/src/selftest.rs    |   6 +-
+ crates/fileshare-linux/src/session.rs     | 130 +++++++++-
+ crates/fileshare-linux/src/ui/overview.rs |  27 ++
+ crates/fileshare-linux/src/ui/state.rs    |  32 ++-
+ crates/fileshare-linux/src/ui/tests.rs    |  34 ++-
+ crates/fileshare-linux/src/ui/worker.rs   |  99 +++++--
+ 13 files changed, 865 insertions(+), 74 deletions(-)
+ create mode 100644 crates/fileshare-linux/src/consent.rs
+
+diff --git a/README.md b/README.md
+index aa62f5e..c2882b3 100644
+--- a/README.md
++++ b/README.md
+@@ -25,6 +25,22 @@ cargo run --release -- calibrate FILE  # each medium alone, then all at once
+ cargo run --release -- ui              # the window
+ ```
+ 
++### Who it links with, and what it takes
++
++The first time a phone links, both screens show a six-digit code and this computer asks whether
++to link. Answer only if the codes match. Once linked, the phone is remembered and not asked
++about again. With no terminal to ask on, a new device is refused. `--expect DEVICE-ID` links
++with that one device without asking (the id is printed when a device links), and
++`--trust-new-devices` links with any, which is only safe on a bench nothing else can reach.
++
++`receive` asks before it takes each file and declines when nobody can answer; `--yes` takes
++every offer, and `--max-size` (MiB) declines anything larger. Nothing is written until an offer
++is accepted, and a received file never replaces one that is already there. The window asks the
++same questions with Allow and Refuse buttons.
++
++If the phone asks for a Bluetooth PIN or passkey, the one to type is printed when the rig
++starts, and changes every run.
++
+ `--mediums bluetooth,wifi,usb` picks which to use and in what order. Reports land in
+ `$XDG_DATA_HOME/crownos/fileshare/reports` as JSON and per-lane CSV.
+ 
+diff --git a/crates/ffsp-linux/src/medium/bluetooth.rs b/crates/ffsp-linux/src/medium/bluetooth.rs
+index 7471aae..a804fa1 100644
+--- a/crates/ffsp-linux/src/medium/bluetooth.rs
++++ b/crates/ffsp-linux/src/medium/bluetooth.rs
+@@ -1,6 +1,8 @@
+ use std::time::Duration;
+ 
+-use bluer::agent::{Agent, AgentHandle, ReqResult, RequestConfirmation, RequestPinCode};
++use bluer::agent::{
++    Agent, AgentHandle, AuthorizeService, ReqError, ReqResult, RequestConfirmation, RequestPinCode,
++};
+ use bluer::rfcomm::{Profile, ProfileHandle, Role};
+ use bluer::{Adapter, Session, Uuid};
+ use ffsp_protocol::medium::{LaneChannel, LaneProfile, framed_channel};
+@@ -15,8 +17,6 @@ use crate::error::{LinuxError, Result};
+ /// left to BlueZ and published over SDP.
+ pub const SERVICE_UUID: Uuid = Uuid::from_u128(0x0000_FCF1_0000_1000_8000_0080_5F9B_34FB);
+ 
+-const PIN: &str = "000000";
+-
+ /// The RFCOMM channel the service record points at.
+ ///
+ /// Fixed rather than auto-assigned so the record below can name it, and so a client whose SDP
+@@ -71,7 +71,12 @@ pub struct BluetoothMedium {
+ impl BluetoothMedium {
+     pub async fn open(discoverable_for: Duration) -> Result<Self> {
+         let session = Session::new().await?;
+-        let agent = session.register_agent(auto_accepting_agent()).await?;
++        let passkey = random_passkey()?;
++        tracing::info!(
++            "if the phone asks for a Bluetooth PIN or passkey, it is {passkey:06}; this changes \
++             every run"
++        );
++        let agent = session.register_agent(pairing_agent(passkey)).await?;
+         let adapter = session.default_adapter().await?;
+ 
+         adapter.set_powered(true).await?;
+@@ -87,7 +92,9 @@ impl BluetoothMedium {
+                 name: Some("CrownOS FileShare".to_owned()),
+                 role: Some(Role::Server),
+                 channel: Some(SERVICE_CHANNEL),
+-                require_authentication: Some(false),
++                // Only a paired, encrypted link reaches the service. The phone pairs on its first
++                // connection, which is a secure RFCOMM connection on Android anyway.
++                require_authentication: Some(true),
+                 require_authorization: Some(false),
+                 auto_connect: Some(true),
+                 service_record: Some(service_record()),
+@@ -147,25 +154,115 @@ impl BluetoothMedium {
+     }
+ }
+ 
+-/// An agent that says yes.
++/// The agent that answers pairing requests while the rig waits for the phone.
++///
++/// It used to say yes to everything, as the system's default agent, with a fixed PIN of 000000.
++/// That let anyone in range pair with this computer for any service while the rig ran, a
++/// keyboard included. Now it is not the default agent, so a desktop that has its own pairing
++/// dialog keeps it; the PIN and passkey are random for each run and printed for the person to
++/// type; and it authorizes this rig's own service and nothing else.
+ ///
+-/// Both ends of this rig are the same person's devices, and a confirmation dialog on a laptop
+-/// that is being benchmarked over SSH is a dialog nobody sees. The pairing is still a real Noise
+-/// handshake above this; Bluetooth pairing here only gets the socket open.
+-fn auto_accepting_agent() -> Agent {
++/// Numeric comparison is still accepted without a prompt, because a benchmark is often driven
++/// over SSH where nobody would see one. The passkey is logged so it can be compared, and the
++/// FFSP handshake above this still has to be confirmed by its own code before anything is
++/// trusted.
++fn pairing_agent(passkey: u32) -> Agent {
++    let pin = format!("{passkey:06}");
+     Agent {
+-        request_default: true,
+-        request_pin_code: Some(Box::new(|_: RequestPinCode| {
+-            Box::pin(async move { ReqResult::Ok(PIN.to_owned()) })
++        request_default: false,
++        request_pin_code: Some(Box::new(move |request: RequestPinCode| {
++            let pin = pin.clone();
++            Box::pin(async move {
++                tracing::info!(device = %request.device, "Bluetooth pairing asked for the PIN");
++                ReqResult::Ok(pin)
++            })
++        })),
++        display_pin_code: Some(Box::new(|request| {
++            Box::pin(async move {
++                tracing::info!(device = %request.device, pin = %request.pincode, "Bluetooth PIN");
++                ReqResult::Ok(())
++            })
++        })),
++        request_passkey: Some(Box::new(move |request| {
++            Box::pin(async move {
++                tracing::info!(device = %request.device, "Bluetooth pairing asked for the passkey");
++                ReqResult::Ok(passkey)
++            })
++        })),
++        display_passkey: Some(Box::new(|request| {
++            Box::pin(async move {
++                tracing::info!(
++                    device = %request.device,
++                    passkey = format!("{:06}", request.passkey),
++                    "Bluetooth passkey"
++                );
++                ReqResult::Ok(())
++            })
++        })),
++        request_confirmation: Some(Box::new(|request: RequestConfirmation| {
++            Box::pin(async move {
++                tracing::info!(
++                    device = %request.device,
++                    passkey = format!("{:06}", request.passkey),
++                    "Bluetooth pairing: check the phone shows this passkey"
++                );
++                ReqResult::Ok(())
++            })
++        })),
++        request_authorization: Some(Box::new(|request| {
++            Box::pin(async move {
++                tracing::info!(device = %request.device, "Bluetooth pairing without a code");
++                ReqResult::Ok(())
++            })
+         })),
+-        display_pin_code: Some(Box::new(|_| Box::pin(async move { ReqResult::Ok(()) }))),
+-        request_passkey: Some(Box::new(|_| Box::pin(async move { ReqResult::Ok(0) }))),
+-        display_passkey: Some(Box::new(|_| Box::pin(async move { ReqResult::Ok(()) }))),
+-        request_confirmation: Some(Box::new(|_: RequestConfirmation| {
+-            Box::pin(async move { ReqResult::Ok(()) })
++        authorize_service: Some(Box::new(|request: AuthorizeService| {
++            Box::pin(async move { authorize(request.service) })
+         })),
+-        request_authorization: Some(Box::new(|_| Box::pin(async move { ReqResult::Ok(()) }))),
+-        authorize_service: Some(Box::new(|_| Box::pin(async move { ReqResult::Ok(()) }))),
+         ..Default::default()
+     }
+ }
++
++/// Only this rig's own service is authorized; a keyboard, an audio sink or a file push is not.
++fn authorize(service: Uuid) -> ReqResult<()> {
++    if service == SERVICE_UUID {
++        ReqResult::Ok(())
++    } else {
++        tracing::warn!(%service, "refused a Bluetooth service this rig does not offer");
++        Err(ReqError::Rejected)
++    }
++}
++
++/// Six random digits, from the kernel.
++fn random_passkey() -> Result<u32> {
++    use std::io::Read;
++    let mut bytes = [0u8; 4];
++    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
++    Ok(u32::from_le_bytes(bytes) % 1_000_000)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_the_rigs_own_service_is_authorized() {
++        assert!(authorize(SERVICE_UUID).is_ok());
++        // Human Interface Device: what a malicious keyboard would ask for.
++        let hid = Uuid::from_u128(0x0000_1124_0000_1000_8000_0080_5F9B_34FB);
++        assert!(authorize(hid).is_err());
++    }
++
++    #[test]
++    fn the_passkey_has_six_digits_and_changes() -> Result<()> {
++        let passkeys = (0..8)
++            .map(|_| random_passkey())
++            .collect::<Result<Vec<u32>>>()?;
++        assert!(passkeys.iter().all(|passkey| *passkey < 1_000_000));
++        assert!(
++            passkeys
++                .iter()
++                .any(|passkey| Some(passkey) != passkeys.first())
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/ffsp-linux/src/medium/tcp.rs b/crates/ffsp-linux/src/medium/tcp.rs
+index a185746..84adeff 100644
+--- a/crates/ffsp-linux/src/medium/tcp.rs
++++ b/crates/ffsp-linux/src/medium/tcp.rs
+@@ -8,17 +8,28 @@ use crate::error::Result;
+ 
+ /// The port the rig listens on when nothing else is asked for.
+ pub const DEFAULT_PORT: u16 = 7423;
++/// The IP-over-USB listener sits one port above the Wi-Fi one unless told otherwise.
++pub const USB_NET_PORT_OFFSET: u16 = 1;
+ 
+-/// Accepts Wi-Fi lanes.
++/// Accepts TCP lanes: Wi-Fi, or IP over USB when built with `bind_with`.
+ #[derive(Debug)]
+ pub struct TcpMedium {
+     listener: TcpListener,
++    profile: LaneProfile,
+ }
+ 
+ impl TcpMedium {
+     pub async fn bind(address: SocketAddr) -> Result<Self> {
++        Self::bind_with(address, LaneProfile::WIFI_INFRA).await
++    }
++
++    /// Binds a listener whose lanes carry `profile`. The engine schedules and groups lanes by
++    /// the channel's profile, so an iPhone USB tether must be `USB_ACCESSORY`: with the Wi-Fi
++    /// profile it would count as the same radio as Wi-Fi and the two would never stripe.
++    pub async fn bind_with(address: SocketAddr, profile: LaneProfile) -> Result<Self> {
+         Ok(Self {
+             listener: TcpListener::bind(address).await?,
++            profile,
+         })
+     }
+ 
+@@ -29,22 +40,18 @@ impl TcpMedium {
+     /// Waits for a peer to connect, and turns the socket into a lane.
+     pub async fn accept(&self) -> Result<(LaneChannel, SocketAddr)> {
+         let (stream, peer) = self.listener.accept().await?;
+-        Ok((lane_from(stream)?, peer))
++        Ok((lane_from(stream, self.profile)?, peer))
+     }
+ 
+     /// Reaches out to a peer instead of waiting for one.
+     pub async fn connect(address: SocketAddr) -> Result<LaneChannel> {
+-        lane_from(TcpStream::connect(address).await?)
++        lane_from(TcpStream::connect(address).await?, LaneProfile::WIFI_INFRA)
+     }
+ }
+ 
+-fn lane_from(stream: TcpStream) -> Result<LaneChannel> {
++fn lane_from(stream: TcpStream, profile: LaneProfile) -> Result<LaneChannel> {
+     // Chunks are a megabyte; waiting 40 ms for Nagle to fill a segment adds latency to every
+     // frame and buys nothing, because the frames are already large.
+     stream.set_nodelay(true)?;
+-    Ok(framed_channel(
+-        LaneId::HANDSHAKE,
+-        LaneProfile::WIFI_INFRA,
+-        stream,
+-    ))
++    Ok(framed_channel(LaneId::HANDSHAKE, profile, stream))
+ }
+diff --git a/crates/ffsp-linux/src/net.rs b/crates/ffsp-linux/src/net.rs
+index 544c228..5d039ef 100644
+--- a/crates/ffsp-linux/src/net.rs
++++ b/crates/ffsp-linux/src/net.rs
+@@ -14,6 +14,9 @@ pub struct LocalInterface {
+     pub name: String,
+     pub address: Ipv4Addr,
+     pub is_wireless: bool,
++    /// An iPhone's Personal Hotspot over USB (kernel driver `ipheth`, or `cdc_ncm` on an Apple
++    /// device on newer kernels). It gets its own lane, so it is never the Wi-Fi listener.
++    pub is_usb_tether: bool,
+ }
+ 
+ /// Picks the interface a peer on the same network can actually reach.
+@@ -21,7 +24,10 @@ pub struct LocalInterface {
+ /// Wireless first, because that is the medium being measured; a wired interface is still better
+ /// than a tunnel.
+ pub fn preferred_interface() -> Result<LocalInterface> {
+-    let mut candidates = enumerate()?;
++    let mut candidates: Vec<_> = enumerate()?
++        .into_iter()
++        .filter(|interface| !interface.is_usb_tether)
++        .collect();
+     candidates.sort_by_key(|interface| (!interface.is_wireless, interface.name.clone()));
+     candidates
+         .into_iter()
+@@ -29,6 +35,37 @@ pub fn preferred_interface() -> Result<LocalInterface> {
+         .ok_or(LinuxError::NoNetworkInterface)
+ }
+ 
++/// The iPhone USB tether, if one is up and has an address.
++///
++/// Needs a default route on the interface (a high metric is fine): `address_of` asks the kernel
++/// for a route through this one device, and a tether with no route at all reads as absent.
++pub fn usb_tether_interface() -> Result<Option<LocalInterface>> {
++    let mut candidates: Vec<_> = enumerate()?
++        .into_iter()
++        .filter(|interface| interface.is_usb_tether)
++        .collect();
++    candidates.sort_by(|a, b| a.name.cmp(&b.name));
++    Ok(candidates.into_iter().next())
++}
++
++/// Is this interface an iPhone tethering link? Read from sysfs, so it needs no privileges.
++fn is_usb_tether(path: &std::path::Path) -> bool {
++    let driver = std::fs::read_link(path.join("device/driver"))
++        .ok()
++        .and_then(|link| {
++            link.file_name()
++                .map(|name| name.to_string_lossy().into_owned())
++        });
++    match driver.as_deref() {
++        Some("ipheth") => true,
++        // Recent kernels can bring an iPhone up as NCM; only Apple's vendor id counts.
++        Some("cdc_ncm") => std::fs::read_to_string(path.join("device/../idVendor"))
++            .map(|vendor| vendor.trim() == "05ac")
++            .unwrap_or(false),
++        _ => false,
++    }
++}
++
+ /// Every routable IPv4 interface that is not a tunnel.
+ pub fn enumerate() -> Result<Vec<LocalInterface>> {
+     let mut found = Vec::new();
+@@ -49,6 +86,7 @@ pub fn enumerate() -> Result<Vec<LocalInterface>> {
+         };
+         found.push(LocalInterface {
+             is_wireless: entry.path().join("wireless").exists(),
++            is_usb_tether: is_usb_tether(&entry.path()),
+             name,
+             address,
+         });
+diff --git a/crates/fileshare-linux/src/consent.rs b/crates/fileshare-linux/src/consent.rs
+new file mode 100644
+index 0000000..6b099e8
+--- /dev/null
++++ b/crates/fileshare-linux/src/consent.rs
+@@ -0,0 +1,302 @@
++//! Who this end will link with, and which files it will take.
++//!
++//! The engine no longer trusts a device it has never seen, and no longer writes a file nobody
++//! accepted. Both questions land here. A person answers them on the terminal; a script answers
++//! them up front with flags; and with neither, the answer is no.
++
++use std::io::{BufRead, IsTerminal, Write};
++
++use ffsp_protocol::device::DeviceId;
++use ffsp_protocol::link::VerificationCode;
++
++/// What to do when a device this machine has never linked with asks to link.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum LinkTrust {
++    /// Show the verification code and ask on the terminal. With no terminal, refuse.
++    Ask,
++    /// Link only with this one device, without asking.
++    Expect(DeviceId),
++    /// Link with any new device, without asking. Only for a bench where nothing else can reach
++    /// this machine.
++    AnyNew,
++}
++
++/// What to do when the linked device offers a file.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum OfferConsent {
++    /// Ask on the terminal. With no terminal, decline.
++    Ask,
++    /// Take every offer, without asking.
++    Always,
++}
++
++/// Something that can put a yes-or-no question to a person.
++pub(crate) trait Asker: std::fmt::Debug {
++    fn ask(&mut self, question: &str) -> bool;
++}
++
++/// Asks on the controlling terminal, and says no when there is none.
++#[derive(Debug, Default)]
++pub(crate) struct Terminal;
++
++impl Asker for Terminal {
++    fn ask(&mut self, question: &str) -> bool {
++        let stdin = std::io::stdin();
++        if !stdin.is_terminal() {
++            eprintln!("{question}\n  no terminal to answer on, so the answer is no");
++            return false;
++        }
++        // The question blocks this worker thread until someone answers; tell the runtime so it
++        // can move other work off it.
++        tokio::task::block_in_place(|| {
++            eprint!("{question} [y/N] ");
++            let _ = std::io::stderr().flush();
++            let mut line = String::new();
++            if stdin.lock().read_line(&mut line).is_err() {
++                return false;
++            }
++            is_yes(&line)
++        })
++    }
++}
++
++fn is_yes(answer: &str) -> bool {
++    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
++}
++
++/// The whole device id, which is what `--expect` takes.
++pub(crate) fn full_id(device: &DeviceId) -> String {
++    device
++        .as_bytes()
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect()
++}
++
++/// Reads a device id as [`full_id`] prints it.
++pub(crate) fn parse_device_id(text: &str) -> Result<DeviceId, String> {
++    let text = text.trim();
++    if text.len() != DeviceId::LEN * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++        return Err(format!(
++            "a device id is {} hex digits, as `fileshare-linux` prints it when a device links",
++            DeviceId::LEN * 2
++        ));
++    }
++    let mut bytes = [0u8; DeviceId::LEN];
++    for (index, byte) in bytes.iter_mut().enumerate() {
++        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
++            .map_err(|error| error.to_string())?;
++    }
++    Ok(DeviceId::from_bytes(bytes))
++}
++
++/// Whether to link with a device this machine has never seen.
++pub(crate) fn decide_link(
++    trust: &LinkTrust,
++    device: &DeviceId,
++    code: &VerificationCode,
++    asker: &mut dyn Asker,
++) -> bool {
++    match trust {
++        LinkTrust::Expect(expected) => {
++            if expected != device {
++                eprintln!(
++                    "refusing device {}: it is not the one given with --expect",
++                    full_id(device)
++                );
++            }
++            expected == device
++        }
++        LinkTrust::AnyNew => {
++            eprintln!(
++                "linking with new device {} (code {code}) because of --trust-new-devices",
++                full_id(device)
++            );
++            true
++        }
++        LinkTrust::Ask => asker.ask(&format!(
++            "A device this computer has never linked with wants to link.\n  \
++             device: {}\n  code:   {code}\n\
++             Check that the phone shows the same code. Link with it?",
++            full_id(device)
++        )),
++    }
++}
++
++/// Whether to take a file the linked device offers.
++pub(crate) fn decide_offer(
++    consent: OfferConsent,
++    names: &[&str],
++    bytes: u64,
++    asker: &mut dyn Asker,
++) -> bool {
++    match consent {
++        OfferConsent::Always => true,
++        OfferConsent::Ask => asker.ask(&format!(
++            "The phone wants to send {} ({bytes} bytes). Accept?",
++            describe_names(names)
++        )),
++    }
++}
++
++fn describe_names(names: &[&str]) -> String {
++    let shown: Vec<String> = names
++        .iter()
++        .take(3)
++        .map(|name| format!("{:?}", printable(name)))
++        .collect();
++    match names.len() {
++        0 => "nothing".to_owned(),
++        count if count > 3 => format!("{} and {} more", shown.join(", "), count - 3),
++        _ => shown.join(", "),
++    }
++}
++
++/// A name with anything that could move the cursor or recolour the terminal taken out.
++fn printable(name: &str) -> String {
++    name.chars()
++        .map(|character| {
++            if character.is_control() || is_bidi_control(character) {
++                '?'
++            } else {
++                character
++            }
++        })
++        .take(120)
++        .collect()
++}
++
++fn is_bidi_control(character: char) -> bool {
++    matches!(character, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Answers every question the same way, and remembers that it was asked.
++    #[derive(Debug)]
++    struct Scripted {
++        answer: bool,
++        asked: Vec<String>,
++    }
++
++    impl Scripted {
++        fn answering(answer: bool) -> Self {
++            Self {
++                answer,
++                asked: Vec::new(),
++            }
++        }
++    }
++
++    impl Asker for Scripted {
++        fn ask(&mut self, question: &str) -> bool {
++            self.asked.push(question.to_owned());
++            self.answer
++        }
++    }
++
++    fn device(byte: u8) -> DeviceId {
++        DeviceId::from_bytes([byte; DeviceId::LEN])
++    }
++
++    fn code() -> VerificationCode {
++        VerificationCode::from_transcript(&[7; 32])
++    }
++
++    #[test]
++    fn a_device_id_survives_printing_and_reading() {
++        let id = DeviceId::from_public_key(&[3; 32]);
++        assert_eq!(parse_device_id(&full_id(&id)), Ok(id));
++        assert_eq!(parse_device_id(&format!("  {}\n", full_id(&id))), Ok(id));
++    }
++
++    #[test]
++    fn a_short_or_malformed_device_id_is_refused() {
++        let id = full_id(&device(1));
++        assert!(parse_device_id(&id[..8]).is_err());
++        assert!(parse_device_id(&format!("{}zz", &id[..62])).is_err());
++        assert!(parse_device_id("").is_err());
++    }
++
++    #[test]
++    fn asking_shows_the_code_and_the_whole_device_id() {
++        let mut asker = Scripted::answering(true);
++        assert!(decide_link(
++            &LinkTrust::Ask,
++            &device(9),
++            &code(),
++            &mut asker
++        ));
++        let question = asker.asked.first().map_or("", String::as_str);
++        assert!(question.contains(&code().to_string()));
++        assert!(question.contains(&full_id(&device(9))));
++    }
++
++    #[test]
++    fn a_no_refuses_the_link() {
++        let mut asker = Scripted::answering(false);
++        assert!(!decide_link(
++            &LinkTrust::Ask,
++            &device(9),
++            &code(),
++            &mut asker
++        ));
++    }
++
++    #[test]
++    fn an_expected_device_links_without_asking_and_any_other_is_refused() {
++        let mut asker = Scripted::answering(true);
++        let trust = LinkTrust::Expect(device(1));
++        assert!(decide_link(&trust, &device(1), &code(), &mut asker));
++        assert!(!decide_link(&trust, &device(2), &code(), &mut asker));
++        assert!(asker.asked.is_empty());
++    }
++
++    #[test]
++    fn an_offer_is_asked_about_unless_told_to_take_everything() {
++        let mut asker = Scripted::answering(false);
++        assert!(!decide_offer(OfferConsent::Ask, &["a.txt"], 5, &mut asker));
++        assert_eq!(asker.asked.len(), 1);
++        assert!(decide_offer(
++            OfferConsent::Always,
++            &["a.txt"],
++            5,
++            &mut asker
++        ));
++        assert_eq!(asker.asked.len(), 1);
++    }
++
++    #[test]
++    fn an_offered_name_cannot_drive_the_terminal() {
++        let mut asker = Scripted::answering(false);
++        decide_offer(
++            OfferConsent::Ask,
++            &["evil\u{1b}[2J\u{202e}txt.exe"],
++            1,
++            &mut asker,
++        );
++        let question = asker.asked.first().map_or("", String::as_str);
++        assert!(!question.contains('\u{1b}'));
++        assert!(!question.contains('\u{202e}'));
++    }
++
++    #[test]
++    fn a_long_list_of_names_is_cut_short() {
++        assert_eq!(describe_names(&["a", "b"]), "\"a\", \"b\"");
++        assert_eq!(
++            describe_names(&["a", "b", "c", "d", "e"]),
++            "\"a\", \"b\", \"c\" and 2 more"
++        );
++    }
++
++    #[test]
++    fn only_a_clear_yes_counts() {
++        assert!(is_yes("y\n"));
++        assert!(is_yes(" YES "));
++        assert!(!is_yes("\n"));
++        assert!(!is_yes("yep"));
++        assert!(!is_yes("n"));
++    }
++}
+diff --git a/crates/fileshare-linux/src/doctor.rs b/crates/fileshare-linux/src/doctor.rs
+index 2b3e052..6b7bc06 100644
+--- a/crates/fileshare-linux/src/doctor.rs
++++ b/crates/fileshare-linux/src/doctor.rs
+@@ -11,9 +11,16 @@ pub(crate) async fn report() -> String {
+     match net::enumerate() {
+         Ok(interfaces) if !interfaces.is_empty() => {
+             for interface in &interfaces {
++                // An iPhone USB tether is listed by name: it becomes its own lane with
++                // `--mediums wifi,usbnet`, never the Wi-Fi listener.
++                let label = if interface.is_usb_tether {
++                    "usb-tether"
++                } else {
++                    "wi-fi"
++                };
+                 let _ = writeln!(
+                     out,
+-                    "  wi-fi        {} {} ({})",
++                    "  {label:<12} {} {} ({})",
+                     tick(true),
+                     interface.address,
+                     interface.name
+diff --git a/crates/fileshare-linux/src/main.rs b/crates/fileshare-linux/src/main.rs
+index f4dc15a..bdefa5c 100644
+--- a/crates/fileshare-linux/src/main.rs
++++ b/crates/fileshare-linux/src/main.rs
+@@ -4,6 +4,7 @@
+ //! comes from `ffsp-linux`; everything above the lane comes from `ffsp-protocol`. What is here
+ //! is the arrangement: which mediums to bring up, in which order, and what to do once they are.
+ 
++mod consent;
+ mod doctor;
+ mod report;
+ mod selftest;
+@@ -18,8 +19,10 @@ use clap::{Parser, Subcommand};
+ use ffsp_protocol::medium::Medium;
+ use ffsp_protocol::metrics::{CalibrationReport, StandaloneRun, TransferReport};
+ 
++use crate::consent::{LinkTrust, OfferConsent};
+ use crate::report::ReportDirectory;
+ use crate::session::{Rig, RigOptions};
++use ffsp_protocol::device::DeviceId;
+ 
+ #[derive(Debug, Parser)]
+ #[command(
+@@ -31,22 +34,43 @@ struct Cli {
+     #[arg(long, value_delimiter = ',', default_value = "bluetooth,wifi,usb")]
+     mediums: Vec<MediumArg>,
+ 
++    /// Port for the iPhone USB-tether listener (`usbnet` medium).
++    #[arg(long, default_value_t = ffsp_linux::medium::tcp::DEFAULT_PORT + ffsp_linux::medium::tcp::USB_NET_PORT_OFFSET)]
++    usbnet_port: u16,
++
+     /// Where reports are written.
+     #[arg(long)]
+     reports: Option<PathBuf>,
+ 
++    /// Link only with this device, without asking. Takes the whole id, as printed when a device
++    /// links. Without it, a device this computer has never seen is asked about on the terminal.
++    #[arg(long, value_parser = consent::parse_device_id, conflicts_with = "trust_new_devices")]
++    expect: Option<DeviceId>,
++
++    /// Link with any device this computer has never seen, without asking. Anyone in Bluetooth
++    /// range or on the same network could then send files; use it only on an isolated bench.
++    #[arg(long)]
++    trust_new_devices: bool,
++
+     #[command(subcommand)]
+     command: Command,
+ }
+ 
+ #[derive(Debug, Subcommand)]
+ enum Command {
+-    /// Waits for the phone, then receives whatever it offers.
++    /// Waits for the phone, then receives what it offers, asking first.
+     Receive {
+         #[arg(long, default_value = ".")]
+         destination: PathBuf,
+         #[arg(long, default_value_t = ffsp_linux::medium::tcp::DEFAULT_PORT)]
+         port: u16,
++        /// Take every offer without asking. Without it, each offer is asked about on the
++        /// terminal, and declined when there is none.
++        #[arg(long)]
++        yes: bool,
++        /// Decline any offer larger than this many mebibytes.
++        #[arg(long, default_value_t = session::DEFAULT_MAX_RECEIVE_BYTES / (1024 * 1024))]
++        max_size: u64,
+     },
+     /// Waits for the phone, then sends a file to it.
+     Send {
+@@ -89,6 +113,9 @@ enum MediumArg {
+     Bluetooth,
+     Wifi,
+     Usb,
++    /// IP over an iPhone's USB tether (ipheth). Announced as the USB medium, so it does not
++    /// contend with Wi-Fi in the scheduler. Cannot be the first medium.
++    Usbnet,
+ }
+ 
+ impl From<MediumArg> for Medium {
+@@ -96,7 +123,7 @@ impl From<MediumArg> for Medium {
+         match value {
+             MediumArg::Bluetooth => Self::BluetoothClassic,
+             MediumArg::Wifi => Self::WifiInfra,
+-            MediumArg::Usb => Self::UsbAccessory,
++            MediumArg::Usb | MediumArg::Usbnet => Self::UsbAccessory,
+         }
+     }
+ }
+@@ -128,6 +155,23 @@ async fn run(cli: Cli) -> Result<()> {
+             .unwrap_or_else(ReportDirectory::default_root),
+     );
+     let mediums: Vec<Medium> = cli.mediums.iter().copied().map(Medium::from).collect();
++    let usb_net = cli.mediums.contains(&MediumArg::Usbnet);
++    if usb_net && cli.mediums.contains(&MediumArg::Usb) {
++        anyhow::bail!(
++            "`usb` (Android accessory) and `usbnet` (iPhone tether) are both the USB lane: pick one"
++        );
++    }
++    if cli.mediums.first() == Some(&MediumArg::Usbnet) {
++        anyhow::bail!(
++            "`usbnet` joins a session; put `wifi` first, for example --mediums wifi,usbnet"
++        );
++    }
++    let usb_net_port = cli.usbnet_port;
++    let link_trust = match (cli.expect, cli.trust_new_devices) {
++        (Some(device), _) => LinkTrust::Expect(device),
++        (None, true) => LinkTrust::AnyNew,
++        (None, false) => LinkTrust::Ask,
++    };
+ 
+     match cli.command {
+         Command::Doctor => {
+@@ -168,11 +212,25 @@ async fn run(cli: Cli) -> Result<()> {
+             tracing::info!(path = %path.display(), "report written");
+             Ok(())
+         }
+-        Command::Receive { destination, port } => {
++        Command::Receive {
++            destination,
++            port,
++            yes,
++            max_size,
++        } => {
+             let mut rig = Rig::start(RigOptions {
+                 mediums,
+                 port,
+                 destination,
++                usb_net,
++                usb_net_port,
++                link_trust,
++                offers: if yes {
++                    OfferConsent::Always
++                } else {
++                    OfferConsent::Ask
++                },
++                max_receive_bytes: max_size.saturating_mul(1024 * 1024),
+                 ..RigOptions::default()
+             })?;
+             rig.bring_up().await?;
+@@ -187,6 +245,9 @@ async fn run(cli: Cli) -> Result<()> {
+                 mediums,
+                 port,
+                 destination: std::env::temp_dir().join("ffsp-inbox"),
++                usb_net,
++                usb_net_port,
++                link_trust,
+                 ..RigOptions::default()
+             })?;
+             let peer = rig.bring_up().await?;
+@@ -197,7 +258,7 @@ async fn run(cli: Cli) -> Result<()> {
+             Ok(())
+         }
+         Command::Calibrate { path, port } => {
+-            let calibration = calibrate(&mediums, &path, port, &reports).await?;
++            let calibration = calibrate(&mediums, &path, port, &link_trust, &reports).await?;
+             print!("{}", summarise_calibration(&calibration));
+             let written = reports.write_calibration(&calibration)?;
+             tracing::info!(path = %written.display(), "calibration written");
+@@ -212,12 +273,13 @@ async fn calibrate(
+     mediums: &[Medium],
+     path: &Path,
+     port: u16,
++    link_trust: &LinkTrust,
+     reports: &ReportDirectory,
+ ) -> Result<CalibrationReport> {
+     let mut standalone = Vec::new();
+     for medium in mediums {
+         tracing::info!(%medium, "calibrating on its own — reconnect the phone when prompted");
+-        let report = one_run(&[*medium], path, port).await?;
++        let report = one_run(&[*medium], path, port, link_trust).await?;
+         print!("{}", report::summarise(&report));
+         reports.write(&format!("alone-{medium}"), &report)?;
+         standalone.push(StandaloneRun {
+@@ -228,7 +290,7 @@ async fn calibrate(
+     }
+ 
+     tracing::info!("calibrating with every medium at once");
+-    let combined_report = one_run(mediums, path, port).await?;
++    let combined_report = one_run(mediums, path, port, link_trust).await?;
+     print!("{}", report::summarise(&combined_report));
+     reports.write("combined", &combined_report)?;
+ 
+@@ -243,11 +305,17 @@ async fn calibrate(
+     })
+ }
+ 
+-async fn one_run(mediums: &[Medium], path: &Path, port: u16) -> Result<TransferReport> {
++async fn one_run(
++    mediums: &[Medium],
++    path: &Path,
++    port: u16,
++    link_trust: &LinkTrust,
++) -> Result<TransferReport> {
+     let mut rig = Rig::start(RigOptions {
+         mediums: mediums.to_vec(),
+         port,
+         destination: std::env::temp_dir().join("ffsp-inbox"),
++        link_trust: link_trust.clone(),
+         ..RigOptions::default()
+     })?;
+     let peer = rig.bring_up().await?;
+diff --git a/crates/fileshare-linux/src/selftest.rs b/crates/fileshare-linux/src/selftest.rs
+index cfefe92..d4d6a2b 100644
+--- a/crates/fileshare-linux/src/selftest.rs
++++ b/crates/fileshare-linux/src/selftest.rs
+@@ -7,7 +7,7 @@ use ffsp_protocol::control::TransferId;
+ use ffsp_protocol::device::{Capabilities, DeviceClass, DeviceId};
+ use ffsp_protocol::engine::{
+     AdoptedLane, Diagnostic, Engine, EngineCommand, EngineConfig, EngineEvent, EngineEvents,
+-    Tuning, start,
++    LinkPolicy, Tuning, start,
+ };
+ use ffsp_protocol::link::{LinkRecord, LinkStore, LinkStoreError, generate_identity};
+ use ffsp_protocol::medium::{Medium, loopback_channel_pair};
+@@ -149,7 +149,9 @@ fn engine(name: &str, class: DeviceClass, destination: PathBuf) -> Result<(Engin
+     .with_capabilities(
+         Capabilities::WIFI_INFRA | Capabilities::USB_ACCESSORY | Capabilities::BLUETOOTH_CLASSIC,
+     )
+-    .with_tuning(Tuning::for_power(PowerHint::Unconstrained));
++    .with_tuning(Tuning::for_power(PowerHint::Unconstrained))
++    // Both ends live in this process, so there is no stranger to ask about.
++    .with_link_policy(LinkPolicy::AcceptAll);
+     Ok(start(config))
+ }
+ 
+diff --git a/crates/fileshare-linux/src/session.rs b/crates/fileshare-linux/src/session.rs
+index 6f9e24b..84aefb7 100644
+--- a/crates/fileshare-linux/src/session.rs
++++ b/crates/fileshare-linux/src/session.rs
+@@ -6,16 +6,19 @@ use std::time::Duration;
+ use anyhow::{Context, Result, anyhow, bail};
+ use ffsp_linux::medium::{BluetoothMedium, TcpMedium, UsbMedium, tcp};
+ use ffsp_linux::{FileLinkStore, net};
++use ffsp_protocol::control::EndReason;
+ use ffsp_protocol::device::{Capabilities, DeviceClass, DeviceId};
+ use ffsp_protocol::engine::{
+     AdoptedLane, Diagnostic, Engine, EngineCommand, EngineConfig, EngineEvent, EngineEvents,
+-    Tuning, start,
++    LinkPolicy, Tuning, start,
+ };
+-use ffsp_protocol::medium::Medium;
++use ffsp_protocol::medium::{LaneProfile, Medium};
+ use ffsp_protocol::metrics::TransferReport;
+ use ffsp_protocol::platform::PowerHint;
+ use ffsp_protocol::wire::LaneId;
+ 
++use crate::consent::{self, Asker, LinkTrust, OfferConsent, Terminal};
++
+ /// How long to wait for the phone to appear on a medium before giving up on it.
+ const MEDIUM_TIMEOUT: Duration = Duration::from_secs(30);
+ /// How long the adapter stays visible while waiting to be found.
+@@ -28,8 +31,21 @@ pub(crate) struct RigOptions {
+     pub(crate) port: u16,
+     pub(crate) destination: PathBuf,
+     pub(crate) name: String,
++    /// Bring the USB lane up as IP over an iPhone's USB tether instead of Android accessory mode.
++    pub(crate) usb_net: bool,
++    pub(crate) usb_net_port: u16,
++    /// What to do when a device this machine has never seen asks to link.
++    pub(crate) link_trust: LinkTrust,
++    /// What to do when the phone offers a file.
++    pub(crate) offers: OfferConsent,
++    /// The largest offer this end will take; anything bigger is declined before a byte is
++    /// written.
++    pub(crate) max_receive_bytes: u64,
+ }
+ 
++/// The default cap on one received offer.
++pub(crate) const DEFAULT_MAX_RECEIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
++
+ impl Default for RigOptions {
+     fn default() -> Self {
+         Self {
+@@ -41,6 +57,11 @@ impl Default for RigOptions {
+             port: tcp::DEFAULT_PORT,
+             destination: PathBuf::from("."),
+             name: hostname(),
++            usb_net: false,
++            usb_net_port: tcp::DEFAULT_PORT + tcp::USB_NET_PORT_OFFSET,
++            link_trust: LinkTrust::Ask,
++            offers: OfferConsent::Ask,
++            max_receive_bytes: DEFAULT_MAX_RECEIVE_BYTES,
+         }
+     }
+ }
+@@ -56,13 +77,19 @@ pub(crate) struct Rig {
+     events: EngineEvents,
+     options: RigOptions,
+     tcp: Option<Arc<TcpMedium>>,
++    usb_tcp: Option<Arc<TcpMedium>>,
+     peer: Option<DeviceId>,
++    asker: Box<dyn Asker + Send>,
+ }
+ 
+ impl Rig {
+     pub(crate) fn start(options: RigOptions) -> Result<Self> {
+         let store = Arc::new(FileLinkStore::open(FileLinkStore::default_path())?);
+         let identity = store.identity()?;
++        tracing::info!(
++            device = consent::full_id(&identity.device_id()),
++            "this computer's device id"
++        );
+         std::fs::create_dir_all(&options.destination)
+             .with_context(|| format!("creating {}", options.destination.display()))?;
+ 
+@@ -72,7 +99,11 @@ impl Rig {
+             .with_capabilities(capabilities_of(&options.mediums))
+             // Balanced caps bulk lanes at two, which would quietly drop one of the three
+             // mediums and read as a slow medium rather than a missing one.
+-            .with_tuning(Tuning::for_power(PowerHint::Unconstrained));
++            .with_tuning(Tuning::for_power(PowerHint::Unconstrained))
++            // A device this machine has never seen is asked about before it is trusted; see
++            // `consent`.
++            .with_link_policy(LinkPolicy::Confirm)
++            .with_max_receive_bytes(options.max_receive_bytes);
+ 
+         let (engine, events) = start(config);
+         Ok(Self {
+@@ -80,7 +111,9 @@ impl Rig {
+             events,
+             options,
+             tcp: None,
++            usb_tcp: None,
+             peer: None,
++            asker: Box::new(Terminal),
+         })
+     }
+ 
+@@ -142,7 +175,25 @@ impl Rig {
+ 
+         loop {
+             match self.next_event().await? {
+-                EngineEvent::LinkSettled { device, accepted } if accepted => return Ok(device),
++                EngineEvent::LinkRequested { device, code } => {
++                    let accepted = consent::decide_link(
++                        &self.options.link_trust,
++                        &device,
++                        &code,
++                        &mut *self.asker,
++                    );
++                    self.engine.send(EngineCommand::ConfirmLink {
++                        peer: device,
++                        accepted,
++                    })?;
++                }
++                EngineEvent::LinkSettled { device, accepted } => {
++                    if accepted {
++                        tracing::info!(device = consent::full_id(&device), "linked");
++                        return Ok(device);
++                    }
++                    bail!("the link with {} was refused", consent::full_id(&device))
++                }
+                 EngineEvent::Diagnostic(Diagnostic::LaneFailed { reason, .. }) => {
+                     bail!("the first lane failed: {reason}")
+                 }
+@@ -153,17 +204,23 @@ impl Rig {
+ 
+     /// Adds a medium to a session that already exists.
+     async fn join(&mut self, peer: DeviceId, medium: Medium) -> Result<()> {
++        let usb_net = medium == Medium::UsbAccessory && self.options.usb_net;
+         let endpoint = match medium {
+             Medium::WifiInfra => {
+                 let interface = net::preferred_interface()?;
+                 format!("{}:{}", interface.address, self.options.port)
+             }
++            // The phone reads "address:port" and dials it over its wired interface.
++            Medium::UsbAccessory if usb_net => {
++                let listener = self.usb_listener().await?;
++                listener.local_addr()?.to_string()
++            }
+             _ => describe(medium),
+         };
+         // Claimed before the invite: claiming flushes the pipe, and once invited the phone's
+         // first frame would be flushed along with the leftovers.
+         let mut usb = match medium {
+-            Medium::UsbAccessory => Some(
++            Medium::UsbAccessory if !usb_net => Some(
+                 tokio::time::timeout(MEDIUM_TIMEOUT, UsbMedium::new(&self.options.name).open())
+                     .await
+                     .with_context(|| {
+@@ -187,6 +244,12 @@ impl Rig {
+                     let (channel, _) = listener.accept().await?;
+                     Ok::<_, anyhow::Error>(channel)
+                 }
++                Medium::UsbAccessory if usb_net => {
++                    let listener = self.usb_listener().await?;
++                    let (channel, peer) = listener.accept().await?;
++                    tracing::info!(%peer, "USB tether connected");
++                    Ok(channel)
++                }
+                 Medium::UsbAccessory => usb
+                     .take()
+                     .ok_or_else(|| anyhow!("the USB lane was not claimed before its invite")),
+@@ -223,6 +286,24 @@ impl Rig {
+         Ok(listener)
+     }
+ 
++    /// Listener on the iPhone USB tether's address (ipheth), carrying the USB lane profile.
++    async fn usb_listener(&mut self) -> Result<Arc<TcpMedium>> {
++        if let Some(listener) = &self.usb_tcp {
++            return Ok(Arc::clone(listener));
++        }
++        let interface = net::usb_tether_interface()?.ok_or_else(|| {
++            anyhow!(
++                "no iPhone USB tether is up: plug the phone in, trust this computer, turn on \
++                 Personal Hotspot, and check `ip addr` shows an address on the ipheth interface"
++            )
++        })?;
++        let address = SocketAddr::new(IpAddr::V4(interface.address), self.options.usb_net_port);
++        let listener = Arc::new(TcpMedium::bind_with(address, LaneProfile::USB_ACCESSORY).await?);
++        tracing::info!(interface = %interface.name, %address, "listening on the USB tether");
++        self.usb_tcp = Some(Arc::clone(&listener));
++        Ok(listener)
++    }
++
+     async fn await_invite(&mut self, medium: Medium) -> Result<LaneId> {
+         loop {
+             match self.next_event().await? {
+@@ -245,7 +326,7 @@ impl Rig {
+         self.await_report().await
+     }
+ 
+-    /// Accepts whatever is offered and waits for this end's report.
++    /// Waits for an offer, takes it if allowed to, and waits for this end's report.
+     pub(crate) async fn receive(&mut self) -> Result<TransferReport> {
+         loop {
+             match self.next_event().await? {
+@@ -255,11 +336,25 @@ impl Rig {
+                     manifest,
+                 } => {
+                     let total: u64 = manifest.entries().iter().map(|entry| entry.len()).sum();
+-                    tracing::info!(bytes = total, "accepting");
+-                    self.engine.send(EngineCommand::Accept {
+-                        peer: device,
+-                        transfer,
+-                    })?;
++                    let names: Vec<&str> = manifest
++                        .entries()
++                        .iter()
++                        .map(|entry| entry.name())
++                        .collect();
++                    if consent::decide_offer(self.options.offers, &names, total, &mut *self.asker) {
++                        tracing::info!(bytes = total, "accepting");
++                        self.engine.send(EngineCommand::Accept {
++                            peer: device,
++                            transfer,
++                        })?;
++                    } else {
++                        tracing::info!(bytes = total, "declining");
++                        self.engine.send(EngineCommand::Decline {
++                            peer: device,
++                            transfer,
++                            reason: EndReason::UserRejected,
++                        })?;
++                    }
+                 }
+                 EngineEvent::TransferReport { report, .. } => return Ok(*report),
+                 EngineEvent::Diagnostic(Diagnostic::EngineFailed { reason }) => {
+@@ -290,9 +385,16 @@ impl Rig {
+             .ok_or_else(|| anyhow!("the engine stopped"))
+     }
+ 
+-    /// Takes the event stream, for a caller that wants to watch it themselves.
+-    pub(crate) fn into_parts(self) -> (Engine, EngineEvents) {
+-        (self.engine, self.events)
++    /// Puts this end's questions to someone other than the terminal.
++    pub(crate) fn with_asker(mut self, asker: Box<dyn Asker + Send>) -> Self {
++        self.asker = asker;
++        self
++    }
++
++    /// Takes the event stream, for a caller that wants to watch it themselves, along with
++    /// whoever answers this end's questions.
++    pub(crate) fn into_parts(self) -> (Engine, EngineEvents, Box<dyn Asker + Send>) {
++        (self.engine, self.events, self.asker)
+     }
+ }
+ 
+diff --git a/crates/fileshare-linux/src/ui/overview.rs b/crates/fileshare-linux/src/ui/overview.rs
+index 323f662..1666810 100644
+--- a/crates/fileshare-linux/src/ui/overview.rs
++++ b/crates/fileshare-linux/src/ui/overview.rs
+@@ -36,6 +36,12 @@ pub(crate) fn overview(store: Store) -> impl View {
+         nothing,
+     );
+ 
++    let question = show(
++        bind(move |runtime| store.question.with(runtime, Option::is_some)),
++        move || question(store),
++        nothing,
++    );
++
+     vstack((
+         heading("Mediums"),
+         mediums,
+@@ -43,6 +49,7 @@ pub(crate) fn overview(store: Store) -> impl View {
+         heading("Transfer"),
+         body(chosen_line),
+         actions(store),
++        question,
+         transfer_progress,
+         divider(),
+         body(store.status),
+@@ -50,6 +57,26 @@ pub(crate) fn overview(store: Store) -> impl View {
+     .gap(12.0)
+ }
+ 
++/// The rig is waiting for a person: to link with a new device, or to take a file.
++fn question(store: Store) -> impl View {
++    let text = bind(move |runtime| {
++        store
++            .question
++            .with(runtime, |question| question.clone().unwrap_or_default())
++    });
++    vstack((
++        body(text),
++        hstack((
++            button("Allow")
++                .variant(ButtonVariant::Primary)
++                .on_click(move |cx, _| store.answer(cx, true)),
++            button("Refuse").on_click(move |cx, _| store.answer(cx, false)),
++        ))
++        .gap(8.0),
++    ))
++    .gap(8.0)
++}
++
+ fn medium_row(cx: &mut Cx, readiness: Signal<(Medium, bool)>) -> impl View + use<> {
+     let (medium, ready) = readiness.with_untracked(cx, |readiness| *readiness);
+     let (tone, description) = if ready {
+diff --git a/crates/fileshare-linux/src/ui/state.rs b/crates/fileshare-linux/src/ui/state.rs
+index 3ecbb28..cf7c6c0 100644
+--- a/crates/fileshare-linux/src/ui/state.rs
++++ b/crates/fileshare-linux/src/ui/state.rs
+@@ -40,6 +40,9 @@ pub(crate) enum RigEvent {
+     Progress(Progress),
+     Finished(Box<TransferReport>),
+     Failed(String),
++    /// A yes-or-no question only a person can answer: whether to link with a new device, or
++    /// whether to take a file. The answer goes back through [`Store::answer`].
++    Question(String),
+ }
+ 
+ /// One medium as the window is currently seeing it.
+@@ -88,7 +91,10 @@ pub(crate) struct Store {
+     pub(crate) progress: Signal<Option<Progress>>,
+     pub(crate) report: Signal<Option<TransferReport>>,
+     pub(crate) chosen: Signal<Option<PathBuf>>,
++    /// The question the rig is waiting on, if any.
++    pub(crate) question: Signal<Option<String>>,
+     control: Signal<Option<UnboundedSender<RigCommand>>>,
++    answers: Signal<Option<UnboundedSender<bool>>>,
+ }
+ 
+ impl Store {
+@@ -102,12 +108,33 @@ impl Store {
+             progress: cx.signal(None),
+             report: cx.signal(None),
+             chosen: cx.signal(None),
++            question: cx.signal(None),
+             control: cx.signal(None),
++            answers: cx.signal(None),
+         }
+     }
+ 
+-    pub(crate) fn attach(self, runtime: &mut Runtime, sender: UnboundedSender<RigCommand>) {
++    pub(crate) fn attach(
++        self,
++        runtime: &mut Runtime,
++        sender: UnboundedSender<RigCommand>,
++        answers: UnboundedSender<bool>,
++    ) {
+         self.control.set(runtime, Some(sender));
++        self.answers.set(runtime, Some(answers));
++    }
++
++    /// Answers the question on screen, if there is one.
++    pub(crate) fn answer(self, runtime: &mut Runtime, yes: bool) {
++        if self.question.with_untracked(runtime, Option::is_none) {
++            return;
++        }
++        self.question.set(runtime, None);
++        self.answers.with_untracked(runtime, |answers| {
++            if let Some(answers) = answers {
++                let _ = answers.send(yes);
++            }
++        });
+     }
+ 
+     /// Sends a command, or quietly does nothing if the worker has not started yet.
+@@ -159,11 +186,14 @@ impl Store {
+                 self.report.set(runtime, Some(*report));
+                 self.busy.set(runtime, false);
+                 self.page.set(runtime, Page::Benchmark);
++                self.question.set(runtime, None);
+             }
+             RigEvent::Failed(reason) => {
+                 self.status.set(runtime, reason);
+                 self.busy.set(runtime, false);
++                self.question.set(runtime, None);
+             }
++            RigEvent::Question(question) => self.question.set(runtime, Some(question)),
+         }
+     }
+ }
+diff --git a/crates/fileshare-linux/src/ui/tests.rs b/crates/fileshare-linux/src/ui/tests.rs
+index 701eb09..2185636 100644
+--- a/crates/fileshare-linux/src/ui/tests.rs
++++ b/crates/fileshare-linux/src/ui/tests.rs
+@@ -19,18 +19,20 @@ struct Window {
+     app: TestApp,
+     store: Store,
+     commands: UnboundedReceiver<RigCommand>,
++    answers: UnboundedReceiver<bool>,
+ }
+ 
+ impl Window {
+     fn open() -> anyhow::Result<Self> {
+         let (sender, commands) = unbounded_channel();
++        let (answer_sender, answers) = unbounded_channel();
+         let slot = Rc::new(Cell::new(None));
+         let published = Rc::clone(&slot);
+         let mut app = TestApp::with_size(
+             component(move |cx| {
+                 provide_theme(cx, Theme::light());
+                 let store = Store::new(cx);
+-                store.attach(cx, sender.clone());
++                store.attach(cx, sender.clone(), answer_sender.clone());
+                 published.set(Some(store));
+                 shell(store)
+             }),
+@@ -43,6 +45,7 @@ impl Window {
+             app,
+             store,
+             commands,
++            answers,
+         })
+     }
+ 
+@@ -112,3 +115,32 @@ fn receive_locks_the_actions_until_the_rig_finishes() -> anyhow::Result<()> {
+     assert!(matches!(window.sent().as_slice(), [RigCommand::Receive]));
+     Ok(())
+ }
++
++#[test]
++fn a_question_waits_for_a_person_and_sends_their_answer() -> anyhow::Result<()> {
++    let mut window = Window::open()?;
++    assert!(!window.app.exists(role(Role::Button).name("Allow")));
++
++    window.apply(RigEvent::Question("Link with device 0a0b?".to_owned()));
++    assert!(window.app.exists(text("Link with device 0a0b?")));
++    window.app.click(role(Role::Button).name("Refuse"));
++    window.app.settle();
++    assert_eq!(window.answers.try_recv().ok(), Some(false));
++    assert!(!window.app.exists(role(Role::Button).name("Allow")));
++
++    window.apply(RigEvent::Question("Accept \"a.txt\"?".to_owned()));
++    window.app.click(role(Role::Button).name("Allow"));
++    window.app.settle();
++    assert_eq!(window.answers.try_recv().ok(), Some(true));
++    assert!(window.answers.try_recv().is_err());
++    Ok(())
++}
++
++#[test]
++fn a_failed_run_takes_its_question_away() -> anyhow::Result<()> {
++    let mut window = Window::open()?;
++    window.apply(RigEvent::Question("Link?".to_owned()));
++    window.apply(RigEvent::Failed("the phone went away".to_owned()));
++    assert!(!window.app.exists(role(Role::Button).name("Allow")));
++    Ok(())
++}
+diff --git a/crates/fileshare-linux/src/ui/worker.rs b/crates/fileshare-linux/src/ui/worker.rs
+index 61290b7..4d893e1 100644
+--- a/crates/fileshare-linux/src/ui/worker.rs
++++ b/crates/fileshare-linux/src/ui/worker.rs
+@@ -1,4 +1,5 @@
+ use std::path::PathBuf;
++use std::sync::{Arc, Mutex};
+ 
+ use crownui::prelude::Cx;
+ use ffsp_protocol::engine::{Diagnostic, EngineEvent};
+@@ -6,6 +7,7 @@ use ffsp_protocol::medium::Medium;
+ use tokio::runtime::Handle;
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+ 
++use crate::consent::{self, Asker};
+ use crate::session::{Rig, RigOptions};
+ use crate::ui::state::{RigCommand, RigEvent, Store};
+ 
+@@ -13,6 +15,32 @@ use crate::ui::state::{RigCommand, RigEvent, Store};
+ const EVENT_BURST: usize = 64;
+ 
+ type EventSender = UnboundedSender<RigEvent>;
++type Answers = Arc<Mutex<UnboundedReceiver<bool>>>;
++
++/// Puts the rig's questions in the window, and waits for the Allow or Refuse button.
++#[derive(Debug)]
++struct WindowAsker {
++    to_window: EventSender,
++    answers: Answers,
++}
++
++impl Asker for WindowAsker {
++    fn ask(&mut self, question: &str) -> bool {
++        let Ok(mut answers) = self.answers.lock() else {
++            return false;
++        };
++        // A press left over from an earlier question must not answer this one.
++        while answers.try_recv().is_ok() {}
++        if self
++            .to_window
++            .send(RigEvent::Question(question.to_owned()))
++            .is_err()
++        {
++            return false;
++        }
++        tokio::task::block_in_place(|| answers.blocking_recv().unwrap_or(false))
++    }
++}
+ 
+ /// Starts the rig on `rig_runtime` and connects it to `store`.
+ ///
+@@ -20,8 +48,13 @@ type EventSender = UnboundedSender<RigEvent>;
+ pub(crate) fn connect_rig(cx: &mut Cx, store: Store, rig_runtime: &Handle) {
+     let (commands, command_receiver) = unbounded_channel();
+     let (events, event_receiver) = unbounded_channel();
+-    rig_runtime.spawn(drive(events, command_receiver));
+-    store.attach(cx, commands);
++    let (answers, answer_receiver) = unbounded_channel();
++    rig_runtime.spawn(drive(
++        events,
++        command_receiver,
++        Arc::new(Mutex::new(answer_receiver)),
++    ));
++    store.attach(cx, commands, answers);
+     apply_events(cx, store, event_receiver);
+ }
+ 
+@@ -41,13 +74,23 @@ fn apply_events(cx: &mut Cx, store: Store, mut events: UnboundedReceiver<RigEven
+     });
+ }
+ 
+-async fn drive(to_window: EventSender, mut commands: UnboundedReceiver<RigCommand>) {
++async fn drive(
++    to_window: EventSender,
++    mut commands: UnboundedReceiver<RigCommand>,
++    answers: Answers,
++) {
+     let _ = to_window.send(RigEvent::Readiness(readiness().await));
+ 
+     while let Some(command) = commands.recv().await {
++        let asker = || -> Box<dyn Asker + Send> {
++            Box::new(WindowAsker {
++                to_window: to_window.clone(),
++                answers: Arc::clone(&answers),
++            })
++        };
+         let outcome = match command {
+-            RigCommand::Receive => receive(&to_window).await,
+-            RigCommand::Send(path) => send(&to_window, path).await,
++            RigCommand::Receive => receive(&to_window, asker()).await,
++            RigCommand::Send(path) => send(&to_window, path, asker()).await,
+             RigCommand::SelfTest => self_test(&to_window).await,
+         };
+         if let Err(reason) = outcome {
+@@ -57,20 +100,25 @@ async fn drive(to_window: EventSender, mut commands: UnboundedReceiver<RigComman
+     }
+ }
+ 
+-async fn receive(to_window: &EventSender) -> anyhow::Result<()> {
++async fn receive(to_window: &EventSender, asker: Box<dyn Asker + Send>) -> anyhow::Result<()> {
+     let _ = to_window.send(RigEvent::Status(
+         "Bringing up Bluetooth, then Wi-Fi and USB over it…".to_owned(),
+     ));
+     let mut rig = Rig::start(RigOptions {
+         destination: destination(),
+         ..RigOptions::default()
+-    })?;
++    })?
++    .with_asker(asker);
+     rig.bring_up().await?;
+     let _ = to_window.send(RigEvent::Status("Waiting for an offer…".to_owned()));
+     pump(to_window, rig, None).await
+ }
+ 
+-async fn send(to_window: &EventSender, path: PathBuf) -> anyhow::Result<()> {
++async fn send(
++    to_window: &EventSender,
++    path: PathBuf,
++    asker: Box<dyn Asker + Send>,
++) -> anyhow::Result<()> {
+     let _ = to_window.send(RigEvent::Status(format!(
+         "Bringing up mediums to send {}…",
+         path.display()
+@@ -78,7 +126,8 @@ async fn send(to_window: &EventSender, path: PathBuf) -> anyhow::Result<()> {
+     let mut rig = Rig::start(RigOptions {
+         destination: destination(),
+         ..RigOptions::default()
+-    })?;
++    })?
++    .with_asker(asker);
+     let peer = rig.bring_up().await?;
+     let _ = to_window.send(RigEvent::Status("Offering…".to_owned()));
+     pump(to_window, rig, Some((peer, path))).await
+@@ -101,7 +150,7 @@ async fn pump(
+     rig: Rig,
+     offer: Option<(ffsp_protocol::device::DeviceId, PathBuf)>,
+ ) -> anyhow::Result<()> {
+-    let (engine, mut events) = rig.into_parts();
++    let (engine, mut events, mut asker) = rig.into_parts();
+     if let Some((peer, path)) = offer {
+         engine.send(ffsp_protocol::engine::EngineCommand::Offer { peer, path })?;
+     }
+@@ -114,14 +163,28 @@ async fn pump(
+                 manifest,
+             } => {
+                 let bytes: u64 = manifest.entries().iter().map(|entry| entry.len()).sum();
+-                let _ = to_window.send(RigEvent::Status(format!(
+-                    "Receiving {} MiB",
+-                    bytes / (1024 * 1024)
+-                )));
+-                engine.send(ffsp_protocol::engine::EngineCommand::Accept {
+-                    peer: device,
+-                    transfer,
+-                })?;
++                let names: Vec<&str> = manifest
++                    .entries()
++                    .iter()
++                    .map(|entry| entry.name())
++                    .collect();
++                if consent::decide_offer(consent::OfferConsent::Ask, &names, bytes, &mut *asker) {
++                    let _ = to_window.send(RigEvent::Status(format!(
++                        "Receiving {} MiB",
++                        bytes / (1024 * 1024)
++                    )));
++                    engine.send(ffsp_protocol::engine::EngineCommand::Accept {
++                        peer: device,
++                        transfer,
++                    })?;
++                } else {
++                    let _ = to_window.send(RigEvent::Status("Declined the offer.".to_owned()));
++                    engine.send(ffsp_protocol::engine::EngineCommand::Decline {
++                        peer: device,
++                        transfer,
++                        reason: ffsp_protocol::control::EndReason::UserRejected,
++                    })?;
++                }
+             }
+             EngineEvent::TransferProgress {
+                 progress, lanes, ..
+-- 
+2.43.0
+

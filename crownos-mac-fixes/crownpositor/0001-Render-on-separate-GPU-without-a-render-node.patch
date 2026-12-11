@@ -1,0 +1,176 @@
+From 835d62e50a39dab02f3ce739de14b44a70500268 Mon Sep 17 00:00:00 2001
+From: v <vx@MacBook-Air-6.local>
+Date: Wed, 9 Dec 2026 20:21:16 +0530
+Subject: [PATCH] fix(compositor): render on the GPU when the display
+ controller has no renderer
+
+On Apple silicon the panel hangs off apple-drm, a display controller with
+no render node, and the GPU is a separate device with only a render node
+and no connectors. Choosing the panel's device to composite on (#31) is
+right for scanout, but rendering then falls back to the display controller
+itself, which cannot render. In that one layout the compositor now renders
+on the GPU's render node: KMS on apple-drm, GL and Vulkan on the GPU.
+
+Every other card renders exactly as before. A card with its own render
+node keeps it. A firmware framebuffer (simpledrm, efidrm, vesadrm) keeps
+rendering on itself, and a card never borrows a GPU that drives displays.
+
+Ported from the M5 MacBook Air bring-up, where scanning out on apple-drm
+and rendering on the GPU's render node got the desktop running; before
+it, the first commit failed with EACCES and the desktop never came up.
+---
+ compositor/src/backend/kms/mod.rs         | 13 +++-
+ compositor/src/backend/kms/primary_gpu.rs | 91 +++++++++++++++++++++++
+ 2 files changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/compositor/src/backend/kms/mod.rs b/compositor/src/backend/kms/mod.rs
+index c1502db..6d8888b 100644
+--- a/compositor/src/backend/kms/mod.rs
++++ b/compositor/src/backend/kms/mod.rs
+@@ -197,7 +197,7 @@ pub fn init(state: &mut State) -> anyhow::Result<()> {
+         })?;
+     let primary_node = DrmNode::from_path(&primary_path)
+         .with_context(|| format!("not a DRM node: {}", primary_path.display()))?;
+-    let primary_render_node = render_node_for(primary_node);
++    let primary_render_node = primary_gpu::render_node(primary_node, &seat_name);
+     tracing::info!(node = %primary_node, render = %primary_render_node, ?api, "primary GPU selected");
+ 
+     state.backend = BackendState::Kms(Box::new(KmsState {
+@@ -385,7 +385,10 @@ fn replace_primary_that_failed_to_open(state: &mut State) -> Result<(), KmsError
+     };
+     tracing::warn!(failed = %kms.primary_node, %node, "the chosen GPU did not open; compositing on another one");
+     kms.primary_node = node;
+-    kms.primary_render_node = render_node_for(node);
++    kms.primary_render_node = primary_gpu::render_node(node, &kms.session.seat());
++    if let Some(device) = kms.devices.get_mut(&node) {
++        device.render_node = kms.primary_render_node;
++    }
+     renderer::attach_renderer(state, node)?;
+     if let Some(kms) = state.backend.kms() {
+         let driver = kms
+@@ -463,8 +466,12 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Kms
+ 
+     // Only the primary GPU gets its renderer now: it composites every
+     // output. Another GPU gets one when a head on it lights up.
+-    let render_node = render_node_for(node);
+     let is_primary = node == kms.primary_node;
++    let render_node = if is_primary {
++        kms.primary_render_node
++    } else {
++        render_node_for(node)
++    };
+     let (gbm, renderer_state) = if is_primary {
+         let gbm = renderer::create_renderer(&mut kms.gpu_manager, fd, node, render_node)?;
+         compile_effect_shaders(kms, render_node, &driver);
+diff --git a/compositor/src/backend/kms/primary_gpu.rs b/compositor/src/backend/kms/primary_gpu.rs
+index 135207d..41d6ed5 100644
+--- a/compositor/src/backend/kms/primary_gpu.rs
++++ b/compositor/src/backend/kms/primary_gpu.rs
+@@ -55,6 +55,68 @@ pub fn primary_gpu(seat: &str) -> io::Result<Option<PathBuf>> {
+     Ok(choose(&candidates).map(|candidate| candidate.path.clone()))
+ }
+ 
++/// The node the compositing GPU `card` renders on. That is its own render
++/// node, except on a system on chip whose display controller has no renderer
++/// and whose GPU has no display (Apple silicon: apple-drm drives the panel,
++/// the GPU has only a render node). There it renders on the GPU's render node,
++/// because the display controller itself cannot render. Every other card,
++/// a firmware framebuffer included, keeps rendering as before.
++pub fn render_node(card: DrmNode, seat: &str) -> DrmNode {
++    let own = |node: DrmNode| node.node_with_type(NodeType::Render).and_then(Result::ok);
++    let others: Vec<(Option<DrmNode>, bool)> = udev::all_gpus(seat)
++        .unwrap_or_default()
++        .iter()
++        .filter_map(|path| DrmNode::from_path(path).ok())
++        .filter(|node| *node != card)
++        .map(|node| (own(node), has_connectors(node)))
++        .collect();
++    let chosen = render_node_of(own(card), is_firmware_framebuffer(card), &others);
++    match chosen {
++        Some(render) if own(card).is_none() => {
++            tracing::info!(%card, %render, "the display controller has no renderer; rendering on the GPU");
++            render
++        }
++        Some(render) => render,
++        None => card,
++    }
++}
++
++/// The choice behind [`render_node`]: the card's own render node, else the
++/// render node of a GPU with no display connectors, unless the card is a
++/// firmware framebuffer. `None` renders on the card node itself.
++fn render_node_of<T: Copy>(
++    own: Option<T>,
++    firmware_framebuffer: bool,
++    others: &[(Option<T>, bool)],
++) -> Option<T> {
++    if own.is_some() || firmware_framebuffer {
++        return own;
++    }
++    others
++        .iter()
++        .find_map(|&(render, has_connectors)| render.filter(|_| !has_connectors))
++}
++
++/// Whether the card has any connector, connected or not, in sysfs.
++fn has_connectors(node: DrmNode) -> bool {
++    let prefix = format!("card{}-", node.minor());
++    std::fs::read_dir("/sys/class/drm").is_ok_and(|entries| {
++        entries
++            .flatten()
++            .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
++    })
++}
++
++/// simpledrm, efidrm and vesadrm show the firmware's framebuffer until the
++/// real driver takes over; they render through software, never on a GPU.
++fn is_firmware_framebuffer(node: DrmNode) -> bool {
++    std::fs::read_to_string(format!(
++        "/sys/class/drm/card{}/device/modalias",
++        node.minor()
++    ))
++    .is_ok_and(|alias| alias.contains("framebuffer"))
++}
++
+ /// The best candidate, by the order in the module documentation.
+ pub fn choose(candidates: &[GpuCandidate]) -> Option<&GpuCandidate> {
+     candidates.iter().max_by_key(|candidate| {
+@@ -118,6 +180,35 @@ mod tests {
+         choose(candidates).and_then(|candidate| candidate.path.to_str())
+     }
+ 
++    #[test]
++    fn a_gpu_with_its_own_render_node_renders_on_it() {
++        assert_eq!(
++            render_node_of(Some(128), false, &[(Some(129), false)]),
++            Some(128)
++        );
++    }
++
++    #[test]
++    fn a_display_controller_renders_on_the_gpu_without_a_display() {
++        // Apple silicon: apple-drm has connectors and no render node; the
++        // GPU has a render node and no connectors.
++        assert_eq!(
++            render_node_of(None, false, &[(Some(128), false)]),
++            Some(128)
++        );
++    }
++
++    #[test]
++    fn a_firmware_framebuffer_keeps_rendering_on_itself() {
++        assert_eq!(render_node_of(None, true, &[(Some(128), false)]), None);
++    }
++
++    #[test]
++    fn a_card_without_a_render_node_does_not_borrow_a_display_gpu() {
++        assert_eq!(render_node_of(None, false, &[(Some(128), true)]), None);
++        assert_eq!(render_node_of::<u32>(None, false, &[]), None);
++    }
++
+     #[test]
+     fn a_laptop_composites_on_the_gpu_of_its_panel() {
+         let integrated = GpuCandidate {
+-- 
+2.54.0 (Apple Git-157)
+
