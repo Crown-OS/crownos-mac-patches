@@ -1,0 +1,25 @@
+From fe25ec391d123e63653176c24fa060f42b554e2c Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:23 +0530
+Subject: [PATCH] Expect the smaller clipboard defaults in the config test
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/config.rs | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index dc79149..b4a978c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -40,8 +40,8 @@ mod tests {
+     #[test]
+     fn defaults_follow_the_config_section() {
+         let config = Config::default();
+-        assert_eq!(config.history_size, 50);
+-        assert_eq!(config.max_entry_bytes, 16 * MIB);
++        assert_eq!(config.history_size, 10);
++        assert_eq!(config.max_entry_bytes, MIB);
+         assert!(!config.persist_primary);
+     }
+ }

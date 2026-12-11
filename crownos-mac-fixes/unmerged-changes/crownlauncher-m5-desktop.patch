@@ -1,0 +1,4773 @@
+From 7ea7455c8cd1b0c6e1340cd02ee7bcf25b26879d Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:10 +0530
+Subject: [PATCH] Spotlight-like search: actions, files, clipboard, timer dial
+
+- Quick actions read from the query by fixed rules: timers, reminders,
+  alarms, stopwatch, volume, brightness, Wi-Fi/Bluetooth, time in a city,
+  websites, lock/sleep/restart/shut down.
+- A timer dial for a timer or reminder without a length.
+- Calculator and unit conversion, Settings pages, a web search row.
+- Files from crownos-file-index: names, text and meaning (Related Files),
+  searched off the UI thread; results kept until the new search answers.
+- Clipboard history from crownos-clipboard: in search, and alone with
+  `crownlauncher clipboard` (Super+C).
+- /Applications .app bundles are scanned first.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ Cargo.lock                   | 108 +++++++-
+ Cargo.toml                   |   6 +
+ examples/design_capture.rs   |  47 +++-
+ src/actions/mod.rs           | 133 ++++++++++
+ src/actions/system.rs        | 318 ++++++++++++++++++++++++
+ src/actions/timers.rs        | 246 +++++++++++++++++++
+ src/actions/words.rs         | 281 +++++++++++++++++++++
+ src/actions/world_clock.rs   | 140 +++++++++++
+ src/calculator/format.rs     |  27 ++
+ src/calculator/mod.rs        |  33 +++
+ src/calculator/parse.rs      | 130 ++++++++++
+ src/catalog/scan.rs          |  30 ++-
+ src/clipboard/link.rs        |  97 ++++++++
+ src/clipboard/mod.rs         | 115 +++++++++
+ src/convert/mod.rs           |   6 +
+ src/convert/parse.rs         |  73 ++++++
+ src/convert/units.rs         | 274 +++++++++++++++++++++
+ src/files/mod.rs             |  72 ++++++
+ src/ipc.rs                   |  35 +++
+ src/lib.rs                   |   6 +
+ src/main.rs                  |   6 +-
+ src/protocol.rs              |   2 +
+ src/search/mod.rs            |   2 +-
+ src/search/results.rs        | 463 +++++++++++++++++++++++++++++++++--
+ src/settings_pages.rs        | 236 ++++++++++++++++++
+ src/surfaces/mod.rs          |   9 +-
+ src/ui/activate.rs           | 120 ++++++++-
+ src/ui/follow.rs             |  58 ++++-
+ src/ui/footer.rs             |  23 +-
+ src/ui/keys.rs               |  24 +-
+ src/ui/mod.rs                |  15 +-
+ src/ui/query.rs              |  96 +++++++-
+ src/ui/results.rs            |   9 +
+ src/ui/search_bar.rs         |   9 +-
+ src/ui/state.rs              |  13 +
+ src/ui/timer_picker/dial.rs  | 196 +++++++++++++++
+ src/ui/timer_picker/keys.rs  |  45 ++++
+ src/ui/timer_picker/mod.rs   | 143 +++++++++++
+ src/ui/timer_picker/model.rs | 188 ++++++++++++++
+ src/ui/visibility.rs         |   2 +
+ src/util/arc.rs              |  42 ++++
+ src/util/mod.rs              |   1 +
+ src/util/xdg.rs              |  13 +-
+ 43 files changed, 3826 insertions(+), 66 deletions(-)
+ create mode 100644 src/actions/mod.rs
+ create mode 100644 src/actions/system.rs
+ create mode 100644 src/actions/timers.rs
+ create mode 100644 src/actions/words.rs
+ create mode 100644 src/actions/world_clock.rs
+ create mode 100644 src/calculator/format.rs
+ create mode 100644 src/calculator/mod.rs
+ create mode 100644 src/calculator/parse.rs
+ create mode 100644 src/clipboard/link.rs
+ create mode 100644 src/clipboard/mod.rs
+ create mode 100644 src/convert/mod.rs
+ create mode 100644 src/convert/parse.rs
+ create mode 100644 src/convert/units.rs
+ create mode 100644 src/files/mod.rs
+ create mode 100644 src/settings_pages.rs
+ create mode 100644 src/ui/timer_picker/dial.rs
+ create mode 100644 src/ui/timer_picker/keys.rs
+ create mode 100644 src/ui/timer_picker/mod.rs
+ create mode 100644 src/ui/timer_picker/model.rs
+ create mode 100644 src/util/arc.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index e4ca104..e46b281 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -321,16 +321,19 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "capture",
++ "crownos-clipboard",
+  "crownos-ipc",
+  "crownplugin-proto",
+  "crownplugin-view",
+  "crowntest",
+  "crownui",
+  "env_logger",
++ "file-index",
+  "freedesktop-icons",
+  "freedesktop_entry_parser",
+  "image",
+  "impeller",
++ "jiff",
+  "log",
+  "motion",
+  "resvg",
+@@ -342,6 +345,14 @@ dependencies = [
+  "zbus",
+ ]
+ 
++[[package]]
++name = "crownos-clipboard"
++version = "0.1.0"
++dependencies = [
++ "crownos-ipc",
++ "serde",
++]
++
+ [[package]]
+ name = "crownos-config"
+ version = "0.2.0"
+@@ -651,6 +662,18 @@ dependencies = [
+  "pin-project-lite",
+ ]
+ 
++[[package]]
++name = "fallible-iterator"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
++
++[[package]]
++name = "fallible-streaming-iterator"
++version = "0.1.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
++
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -666,6 +689,17 @@ dependencies = [
+  "simd-adler32",
+ ]
+ 
++[[package]]
++name = "file-index"
++version = "0.1.0"
++dependencies = [
++ "crownos-ipc",
++ "rusqlite",
++ "serde",
++ "thiserror 2.0.21",
++ "walkdir",
++]
++
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.15"
+@@ -689,6 +723,12 @@ version = "0.9.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
+ 
++[[package]]
++name = "foldhash"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
++
+ [[package]]
+ name = "freedesktop-icons"
+ version = "0.4.0"
+@@ -813,12 +853,30 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
++[[package]]
++name = "hashbrown"
++version = "0.15.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
++dependencies = [
++ "foldhash",
++]
++
+ [[package]]
+ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+ 
++[[package]]
++name = "hashlink"
++version = "0.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1"
++dependencies = [
++ "hashbrown 0.15.5",
++]
++
+ [[package]]
+ name = "hermit-abi"
+ version = "0.5.3"
+@@ -886,7 +944,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+ dependencies = [
+  "equivalent",
+- "hashbrown",
++ "hashbrown 0.17.1",
+ ]
+ 
+ [[package]]
+@@ -954,10 +1012,12 @@ dependencies = [
+  "defmt",
+  "jiff-core",
+  "jiff-static",
++ "jiff-tzdb-platform",
+  "log",
+  "portable-atomic",
+  "portable-atomic-util",
+  "serde_core",
++ "windows-link",
+ ]
+ 
+ [[package]]
+@@ -982,6 +1042,21 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "jiff-tzdb"
++version = "0.1.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
++
++[[package]]
++name = "jiff-tzdb-platform"
++version = "0.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
++dependencies = [
++ "jiff-tzdb",
++]
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.107"
+@@ -1067,6 +1142,17 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "libsqlite3-sys"
++version = "0.35.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "133c182a6a2c87864fe97778797e46c7e999672690dc9fa3ee8e241aa4a9c13f"
++dependencies = [
++ "cc",
++ "pkg-config",
++ "vcpkg",
++]
++
+ [[package]]
+ name = "linux-raw-sys"
+ version = "0.12.1"
+@@ -1524,6 +1610,20 @@ dependencies = [
+  "windowing",
+ ]
+ 
++[[package]]
++name = "rusqlite"
++version = "0.37.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "165ca6e57b20e1351573e3729b958bc62f0e48025386970b6e4d29e7a7e71f3f"
++dependencies = [
++ "bitflags 2.13.2",
++ "fallible-iterator",
++ "fallible-streaming-iterator",
++ "hashlink",
++ "libsqlite3-sys",
++ "smallvec",
++]
++
+ [[package]]
+ name = "rustc-hash"
+ version = "2.1.3"
+@@ -2019,6 +2119,12 @@ dependencies = [
+  "wasm-bindgen",
+ ]
+ 
++[[package]]
++name = "vcpkg"
++version = "0.2.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
++
+ [[package]]
+ name = "version_check"
+ version = "0.9.5"
+diff --git a/Cargo.toml b/Cargo.toml
+index 5df6e0e..9cdb5ae 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -11,6 +11,7 @@ repository = "https://github.com/crown-os/crownlauncher"
+ crownui = { git = "https://github.com/crown-os/crownui", default-features = false, features = ["wayland", "impeller", "static", "tokio"] }
+ motion = { git = "https://github.com/crown-os/crownui" }
+ crownos-ipc = { git = "https://github.com/crown-os/crownos-ipc", features = ["tokio"] }
++crownos-clipboard = { git = "https://github.com/crown-os/crownos-clipboard", default-features = false }
+ crownplugin-proto = { git = "https://github.com/crown-os/crownos-plugins" }
+ crownplugin-view = { git = "https://github.com/crown-os/crownos-plugins", features = ["icons"] }
+ 
+@@ -25,6 +26,8 @@ freedesktop_entry_parser = "1.3"
+ freedesktop-icons = "0.4"
+ resvg = { version = "0.48", default-features = false }
+ image = { version = "0.25", default-features = false, features = ["png"] }
++jiff = "0.2"
++file-index = { path = "../crownos-file-index/crates/file-index" }
+ 
+ [dev-dependencies]
+ capture = { path = "../crownui/capture" }
+@@ -65,3 +68,6 @@ crownos-ipc = { path = "../crownos-ipc" }
+ 
+ [patch."https://github.com/crown-os/crownos-config"]
+ crownos-config = { path = "../crownos-config" }
++
++[patch."https://github.com/crown-os/crownos-clipboard"]
++crownos-clipboard = { path = "../crownos-clipboard" }
+diff --git a/examples/design_capture.rs b/examples/design_capture.rs
+index 9f4b3ed..0f465bd 100644
+--- a/examples/design_capture.rs
++++ b/examples/design_capture.rs
+@@ -13,9 +13,10 @@ use std::{
+ use anyhow::{Context, Result, anyhow};
+ use capture::{CaptureApp, Carrier};
+ use crownlauncher::{
++    actions,
+     catalog::{Catalog, scan},
+-    search::{Query, Results, Selection},
+-    ui::{Launcher, Observers, overlay},
++    search::{LocalFinds, Query, Results, Selection},
++    ui::{Launcher, Observers, TimerPicker, overlay},
+     window_config,
+ };
+ use crownplugin_proto::{SearchHit, SearchResults};
+@@ -241,7 +242,14 @@ impl Session {
+         let launcher = self.launcher;
+         let cx = self.app.ui().cx();
+         let found = launcher.catalog.with(cx, |catalog| {
+-            Results::new(query, &catalog.search(&Query::new(query), APP_RESULTS))
++            Results::new(
++                query,
++                LocalFinds {
++                    actions: actions::find(query),
++                    apps: &catalog.search(&Query::new(query), APP_RESULTS),
++                    ..LocalFinds::default()
++                },
++            )
+         });
+         launcher.query.set(cx, query.to_owned());
+         launcher.results.set(cx, found);
+@@ -263,6 +271,13 @@ impl Session {
+         });
+     }
+ 
++    fn pick_timer(&mut self, heading: &str, seconds: u32) {
++        let cx = self.app.ui().cx();
++        let mut picker = TimerPicker::new(heading.to_owned(), None);
++        picker.set(seconds);
++        self.launcher.timer_picker.set(cx, Some(picker));
++    }
++
+     fn select(&mut self, row: usize) {
+         let cx = self.app.ui().cx();
+         self.launcher.selection.set(cx, Selection(row));
+@@ -297,6 +312,27 @@ fn hit(id: &str, title: &str, subtitle: &str, icon: &str) -> SearchHit {
+     }
+ }
+ 
++fn capture_timer(carrier: &mut Carrier, catalog: &Catalog) -> Result<()> {
++    let mut session = Session::open(catalog.clone())?;
++    session.search("create a timer");
++    session.capture(
++        carrier,
++        "Timer",
++        "Timer request",
++        "A timer without a length offers the dial",
++    )?;
++    session.pick_timer("New Timer", 15 * 60);
++    session.capture(carrier, "Timer", "Timer dial", "Picking 15 minutes on the dial")?;
++    session.pick_timer("Tea Timer", 60 * 60 + 15 * 60);
++    session.capture(
++        carrier,
++        "Timer",
++        "Timer dial past an hour",
++        "An hour and a quarter: the hours ring under the minutes",
++    )?;
++    Ok(())
++}
++
+ fn capture_search_window(carrier: &mut Carrier, catalog: &Catalog) -> Result<()> {
+     let mut session = Session::open(catalog.clone())?;
+     session.capture(
+@@ -412,7 +448,10 @@ fn main() -> Result<()> {
+         "Launcher",
+         "crownlauncher: the Raycast-style glass search window (878x602 surface centred on the output), captured headlessly from the current source.",
+     );
+-    capture_search_window(&mut carrier, &catalog)?;
++    capture_timer(&mut carrier, &catalog)?;
++    if std::env::var_os("CROWN_CAPTURE_TIMER_ONLY").is_none() {
++        capture_search_window(&mut carrier, &catalog)?;
++    }
+     capture_without_blur(&mut carrier, &catalog)?;
+     capture_no_apps(&mut carrier)?;
+     let path: PathBuf = carrier.write(None)?;
+diff --git a/src/actions/mod.rs b/src/actions/mod.rs
+new file mode 100644
+index 0000000..451cabe
+--- /dev/null
++++ b/src/actions/mod.rs
+@@ -0,0 +1,133 @@
++//! Quick actions, like Spotlight's: `timer for 2 mins`, `remind me to call mom in 10 min`,
++//! `alarm at 7am`, `volume 40`, `turn off wifi`, `lock`, `time in tokyo`. Each request is
++//! read by fixed rules from its words, with no model, so an action shows as the person types.
++
++mod system;
++mod timers;
++mod words;
++mod world_clock;
++
++pub use timers::timer_command;
++pub use words::describe_length;
++
++/// One thing the launcher can do for a request.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Action {
++    pub title: String,
++    pub subtitle: String,
++    /// A Lucide icon name.
++    pub icon: &'static str,
++    /// The word on the footer button: `Run`, `Copy`, `Open`.
++    pub verb: &'static str,
++    pub perform: Perform,
++}
++
++/// What picking an action does.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Perform {
++    /// Runs this command.
++    Command(Vec<String>),
++    /// Asks for a length on the timer dial under `heading`, then starts a timer with `label`.
++    PickTimer {
++        heading: String,
++        label: Option<String>,
++    },
++}
++
++impl Action {
++    fn new(title: impl Into<String>, icon: &'static str, command: &[&str]) -> Self {
++        Self {
++            title: title.into(),
++            subtitle: String::new(),
++            icon,
++            verb: "Run",
++            perform: Perform::Command(command.iter().map(|part| (*part).to_owned()).collect()),
++        }
++    }
++
++    fn pick_timer(title: impl Into<String>, heading: String, label: Option<String>) -> Self {
++        Self {
++            title: title.into(),
++            subtitle: String::new(),
++            icon: "timer",
++            verb: "Choose",
++            perform: Perform::PickTimer { heading, label },
++        }
++    }
++
++    /// The command this action runs; empty when it opens the timer dial.
++    pub fn command(&self) -> &[String] {
++        match &self.perform {
++            Perform::Command(command) => command,
++            Perform::PickTimer { .. } => &[],
++        }
++    }
++
++    fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
++        self.subtitle = subtitle.into();
++        self
++    }
++
++    fn verb(mut self, verb: &'static str) -> Self {
++        self.verb = verb;
++        self
++    }
++}
++
++/// The actions that `query` asks for, the best first.
++pub fn find(query: &str) -> Vec<Action> {
++    let query = query.trim();
++    if query.len() < 3 {
++        return Vec::new();
++    }
++    let words = words::words(query);
++    [
++        timers::reminder(&words),
++        timers::alarm(&words),
++        timers::timer(&words),
++        timers::stopwatch(&words),
++        system::volume(&words),
++        system::brightness(&words),
++        system::radio(&words),
++        world_clock::time_in(&words),
++        system::website(query),
++    ]
++    .into_iter()
++    .flatten()
++    .chain(system::commands(query))
++    .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn first(query: &str) -> Option<Vec<String>> {
++        find(query)
++            .into_iter()
++            .next()
++            .map(|action| action.command().to_vec())
++    }
++
++    fn command(parts: &[&str]) -> Option<Vec<String>> {
++        Some(parts.iter().map(|part| (*part).to_owned()).collect())
++    }
++
++    #[test]
++    fn requests_become_commands() {
++        assert_eq!(
++            first("create a timer for 2mins"),
++            command(&["crownbar", "timer", "start", "120s"])
++        );
++        assert_eq!(
++            first("lock"),
++            command(&["loginctl", "lock-session"])
++        );
++        assert_eq!(
++            first("turn off wifi"),
++            command(&["nmcli", "radio", "wifi", "off"])
++        );
++        assert_eq!(first("firefox"), None);
++        assert_eq!(first("ti"), None);
++    }
++}
+diff --git a/src/actions/system.rs b/src/actions/system.rs
+new file mode 100644
+index 0000000..43e960e
+--- /dev/null
++++ b/src/actions/system.rs
+@@ -0,0 +1,318 @@
++//! Actions on the computer: power, volume, brightness, Wi-Fi and Bluetooth, the trash, and
++//! opening a website by its address.
++
++use std::{fs, path::PathBuf};
++
++use super::Action;
++
++const BACKLIGHTS: &str = "/sys/class/backlight";
++/// How much `volume up` or `brightness down` changes, in percent.
++const STEP_PERCENT: u32 = 10;
++/// Top-level domains that make a typed word an address and not a file name.
++const WEB_DOMAINS: &[&str] = &[
++    "com", "org", "net", "io", "dev", "app", "ai", "co", "me", "edu", "gov", "info", "xyz",
++    "tv", "gg", "in", "uk", "us", "ca", "de", "fr", "jp", "au", "ru", "br",
++    "es", "it", "nl", "ly", "page", "site", "tech", "wiki",
++];
++
++struct Command {
++    title: &'static str,
++    icon: &'static str,
++    phrases: &'static [&'static str],
++    command: &'static [&'static str],
++}
++
++const COMMANDS: &[Command] = &[
++    Command {
++        title: "Lock Screen",
++        icon: "lock",
++        phrases: &["lock", "lock screen", "lock computer"],
++        command: &["loginctl", "lock-session"],
++    },
++    Command {
++        title: "Sleep",
++        icon: "moon",
++        phrases: &["sleep", "suspend"],
++        command: &["systemctl", "suspend"],
++    },
++    Command {
++        title: "Restart",
++        icon: "rotate-ccw",
++        phrases: &["restart", "reboot"],
++        command: &["systemctl", "reboot"],
++    },
++    Command {
++        title: "Shut Down",
++        icon: "power",
++        phrases: &["shut down", "shutdown", "power off", "poweroff", "turn off computer"],
++        command: &["systemctl", "poweroff"],
++    },
++    Command {
++        title: "Empty Trash",
++        icon: "trash-2",
++        phrases: &["empty trash", "empty bin", "empty the trash"],
++        command: &["gio", "trash", "--empty"],
++    },
++    Command {
++        title: "Take Screenshot",
++        icon: "camera",
++        phrases: &["screenshot", "take screenshot", "take a screenshot"],
++        command: &["crownos-screenshot", "shot"],
++    },
++];
++
++/// Fixed commands whose name the query starts: `lock`, `shut d`, `empty tr`.
++pub fn commands(query: &str) -> Vec<Action> {
++    let query = query.trim().to_lowercase();
++    let mut found: Vec<Action> = COMMANDS
++        .iter()
++        .filter(|command| {
++            command
++                .phrases
++                .iter()
++                .any(|phrase| phrase.starts_with(query.as_str()))
++        })
++        .map(|command| Action::new(command.title, command.icon, command.command))
++        .collect();
++    let logs_out = ["log out", "logout", "sign out"]
++        .iter()
++        .any(|phrase| phrase.starts_with(query.as_str()));
++    if let Some(session) = std::env::var("XDG_SESSION_ID").ok().filter(|_| logs_out) {
++        found.push(Action::new(
++            "Log Out",
++            "log-out",
++            &["loginctl", "terminate-session", &session],
++        ));
++    }
++    found
++}
++
++/// `volume 40`, `set volume to 40%`, `volume up`, `louder`, `mute`, `unmute`.
++pub fn volume(words: &[String]) -> Option<Action> {
++    const SINK: &str = "@DEFAULT_AUDIO_SINK@";
++    let first = words.first().map(String::as_str);
++    if first == Some("mute") || first == Some("unmute") {
++        let (title, value) = if first == Some("mute") {
++            ("Mute Sound", "1")
++        } else {
++            ("Unmute Sound", "0")
++        };
++        return Some(Action::new(title, "volume-x", &["wpctl", "set-mute", SINK, value]));
++    }
++    let about_volume = has_any(words, &["volume", "louder", "quieter"]);
++    if !about_volume {
++        return None;
++    }
++    let (title, value) = match (percent(words), direction(words)) {
++        (Some(level), _) => (format!("Set Volume to {level}%"), format!("{level}%")),
++        (None, Some(true)) => ("Turn Volume Up".to_owned(), format!("{STEP_PERCENT}%+")),
++        (None, Some(false)) => ("Turn Volume Down".to_owned(), format!("{STEP_PERCENT}%-")),
++        (None, None) => return None,
++    };
++    Some(Action::new(
++        title,
++        "volume-2",
++        &["wpctl", "set-volume", "-l", "1.0", SINK, &value],
++    ))
++}
++
++/// `brightness 70`, `brightness up`, `dim the screen`, `brightness max`. Set through logind,
++/// which lets the person at the seat change it without root.
++pub fn brightness(words: &[String]) -> Option<Action> {
++    let about = has_any(words, &["brightness", "brighter", "dimmer", "dim"]);
++    if !about {
++        return None;
++    }
++    let backlight = Backlight::first()?;
++    let (title, level) = match (percent(words), direction(words)) {
++        (Some(level), _) => (format!("Set Brightness to {level}%"), level),
++        _ if has_any(words, &["max", "maximum", "full"]) => ("Full Brightness".to_owned(), 100),
++        (None, Some(up)) => {
++            let now = backlight.percent();
++            let level = if up {
++                (now + STEP_PERCENT).min(100)
++            } else {
++                now.saturating_sub(STEP_PERCENT).max(1)
++            };
++            (format!("Set Brightness to {level}%"), level)
++        }
++        (None, None) if has_any(words, &["dim", "dimmer"]) => {
++            ("Dim the Screen".to_owned(), backlight.percent().saturating_sub(STEP_PERCENT).max(1))
++        }
++        (None, None) => return None,
++    };
++    let value = (u64::from(backlight.max) * u64::from(level.clamp(1, 100)) / 100).max(1);
++    Some(Action::new(
++        title,
++        "sun",
++        &[
++            "busctl",
++            "call",
++            "org.freedesktop.login1",
++            "/org/freedesktop/login1/session/auto",
++            "org.freedesktop.login1.Session",
++            "SetBrightness",
++            "ssu",
++            "backlight",
++            &backlight.name,
++            &value.to_string(),
++        ],
++    ))
++}
++
++/// `turn off wifi`, `wifi on`, `disable bluetooth`.
++pub fn radio(words: &[String]) -> Option<Action> {
++    let on = if has_any(words, &["on", "enable", "connect"]) {
++        true
++    } else if has_any(words, &["off", "disable", "disconnect"]) {
++        false
++    } else {
++        return None;
++    };
++    let state = if on { "on" } else { "off" };
++    let label = if on { "On" } else { "Off" };
++    if has_any(words, &["wifi", "wireless"]) {
++        return Some(Action::new(
++            format!("Turn Wi-Fi {label}"),
++            if on { "wifi" } else { "wifi-off" },
++            &["nmcli", "radio", "wifi", state],
++        ));
++    }
++    has_any(words, &["bluetooth"]).then(|| {
++        Action::new(
++            format!("Turn Bluetooth {label}"),
++            if on { "bluetooth" } else { "bluetooth-off" },
++            &["bluetoothctl", "power", state],
++        )
++    })
++}
++
++/// `github.com` or `https://example.org/page` opens in the browser.
++pub fn website(query: &str) -> Option<Action> {
++    if query.contains(char::is_whitespace) {
++        return None;
++    }
++    let lowercase = query.to_lowercase();
++    let has_scheme = lowercase.starts_with("http://") || lowercase.starts_with("https://");
++    let host = lowercase
++        .trim_start_matches("https://")
++        .trim_start_matches("http://")
++        .split(['/', '?', '#'])
++        .next()?;
++    let looks_like_host = host
++        .chars()
++        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'));
++    let known_domain = host
++        .rsplit_once('.')
++        .is_some_and(|(_, domain)| WEB_DOMAINS.contains(&domain));
++    if !(has_scheme || (looks_like_host && known_domain)) {
++        return None;
++    }
++    let address = if has_scheme {
++        query.to_owned()
++    } else {
++        format!("https://{query}")
++    };
++    Some(
++        Action::new(format!("Open {query}"), "globe", &["xdg-open", &address])
++            .subtitle("Website")
++            .verb("Open"),
++    )
++}
++
++/// A number with or without `%`: `40`, `40%`, `to 40 percent`.
++fn percent(words: &[String]) -> Option<u32> {
++    words.iter().find_map(|word| {
++        word.trim_end_matches('%')
++            .parse::<u32>()
++            .ok()
++            .filter(|level| *level <= 100)
++    })
++}
++
++/// `Some(true)` for up, `Some(false)` for down.
++fn direction(words: &[String]) -> Option<bool> {
++    if has_any(words, &["up", "louder", "brighter", "increase", "raise", "higher"]) {
++        Some(true)
++    } else if has_any(words, &["down", "quieter", "dimmer", "decrease", "lower"]) {
++        Some(false)
++    } else {
++        None
++    }
++}
++
++fn has_any(words: &[String], wanted: &[&str]) -> bool {
++    words.iter().any(|word| wanted.contains(&word.as_str()))
++}
++
++struct Backlight {
++    name: String,
++    path: PathBuf,
++    max: u32,
++}
++
++impl Backlight {
++    fn first() -> Option<Self> {
++        let entry = fs::read_dir(BACKLIGHTS).ok()?.flatten().next()?;
++        let path = entry.path();
++        let max = read_number(&path.join("max_brightness"))?;
++        Some(Self {
++            name: entry.file_name().to_string_lossy().into_owned(),
++            path,
++            max,
++        })
++    }
++
++    fn percent(&self) -> u32 {
++        let now = read_number(&self.path.join("brightness")).unwrap_or(self.max);
++        (u64::from(now) * 100 / u64::from(self.max.max(1))) as u32
++    }
++}
++
++fn read_number(path: &std::path::Path) -> Option<u32> {
++    fs::read_to_string(path).ok()?.trim().parse().ok()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{super::words::words, *};
++
++    #[test]
++    fn power_commands_match_as_typed() {
++        let titles = |query| commands(query).into_iter().map(|action| action.title).collect::<Vec<_>>();
++        assert_eq!(titles("lock"), ["Lock Screen"]);
++        assert_eq!(titles("shut"), ["Shut Down"]);
++        assert_eq!(titles("empty tr"), ["Empty Trash"]);
++        assert!(titles("firefox").is_empty());
++    }
++
++    #[test]
++    fn volume_requests() {
++        let value = |query| volume(&words(query)).and_then(|action| action.command().last().cloned());
++        assert_eq!(value("volume 40"), Some("40%".into()));
++        assert_eq!(value("set volume to 40%"), Some("40%".into()));
++        assert_eq!(value("volume up"), Some("10%+".into()));
++        assert_eq!(value("mute"), Some("1".into()));
++        assert_eq!(value("volume"), None);
++    }
++
++    #[test]
++    fn radios_need_a_device_and_a_state() {
++        let command = |query| radio(&words(query)).map(|action| action.command().join(" "));
++        assert_eq!(command("turn off wifi"), Some("nmcli radio wifi off".into()));
++        assert_eq!(command("Wi-Fi on"), Some("nmcli radio wifi on".into()));
++        assert_eq!(command("disable bluetooth"), Some("bluetoothctl power off".into()));
++        assert_eq!(command("wifi"), None);
++        assert_eq!(command("turn on the lights"), None);
++    }
++
++    #[test]
++    fn addresses_open_but_file_names_do_not() {
++        let address = |query| website(query).and_then(|action| action.command().last().cloned());
++        assert_eq!(address("github.com"), Some("https://github.com".into()));
++        assert_eq!(address("https://x.org/a b"), None);
++        assert_eq!(address("http://localhost:8080"), Some("http://localhost:8080".into()));
++        assert_eq!(address("notes.txt"), None);
++        assert_eq!(address("main.rs"), None);
++    }
++}
+diff --git a/src/actions/timers.rs b/src/actions/timers.rs
+new file mode 100644
+index 0000000..81e81fe
+--- /dev/null
++++ b/src/actions/timers.rs
+@@ -0,0 +1,246 @@
++//! Timers, reminders, alarms and the stopwatch, all run by the bar's live activities: a
++//! finished timer rings and posts a notification with its label.
++
++use std::ops::Range;
++
++use jiff::{ToSpan as _, Zoned, civil::Time};
++
++use super::{
++    Action,
++    words::{ClockTime, clock_time, describe_clock, describe_length, duration},
++};
++
++const BAR: &str = "crownbar";
++/// Words that start the label of a timer: `timer for 5 min called tea`.
++const LABEL_MARKERS: &[&str] = &["called", "named", "labeled", "labelled", "for"];
++/// Words that only join a time to the rest: `in 10 min`, `at 5pm`.
++const TIME_JOINERS: &[&str] = &["in", "at", "for"];
++
++pub fn timer(words: &[String]) -> Option<Action> {
++    let asks_for_timer = has_any(words, &["timer", "countdown", "pomodoro"]);
++    if !asks_for_timer {
++        return None;
++    }
++    if has_any(words, &["cancel", "stop", "clear", "delete", "remove"]) {
++        return Some(Action::new("Cancel Timers", "timer-off", &[BAR, "timer", "cancel"]));
++    }
++    let (seconds, label) = match duration(words) {
++        Some((seconds, span)) => (seconds, text_after(words, LABEL_MARKERS, &span)),
++        None if has_any(words, &["pomodoro"]) => (25 * 60, Some("Focus".to_owned())),
++        None => {
++            let label = text_after(words, &["called", "named", "labeled", "labelled"], &(0..0));
++            let heading = label
++                .as_deref()
++                .map_or_else(|| "New Timer".to_owned(), |label| format!("{} Timer", capitalized(label)));
++            return Some(
++                Action::pick_timer("Set a Timer…", heading, label)
++                    .subtitle("Pick how long on a dial"),
++            );
++        }
++    };
++    let title = match &label {
++        Some(label) => format!("{} timer: {}", capitalized(label), describe_length(seconds)),
++        None => format!("Timer for {}", describe_length(seconds)),
++    };
++    Some(start_timer(title, seconds, label.as_deref()).subtitle("Starts a countdown in the bar"))
++}
++
++/// `remind me to call mom in 10 minutes`, `remind me at 5pm to stretch`.
++pub fn reminder(words: &[String]) -> Option<Action> {
++    let asks = words.first().is_some_and(|word| word == "remind" || word == "reminder");
++    if !asks {
++        return None;
++    }
++    let Some((seconds, span, when)) = when(words) else {
++        let task = text_after(words, &["to", "about", "that", "reminder", "me"], &(0..0))?;
++        return Some(
++            Action::pick_timer(
++                format!("Remind me to {task}…"),
++                format!("Remind me to {task}"),
++                Some(task),
++            )
++            .subtitle("Pick when on a dial"),
++        );
++    };
++    let task = text_after(words, &["to", "about", "that", "reminder", "me"], &span)?;
++    Some(
++        start_timer(format!("Remind me to {task}"), seconds, Some(&task))
++            .subtitle(format!("{when}, as a notification")),
++    )
++}
++
++/// `alarm at 7am`, `wake me up at 6:30`, `set an alarm for 7:15 pm called gym`.
++pub fn alarm(words: &[String]) -> Option<Action> {
++    let asks = has_any(words, &["alarm"]) || (has_any(words, &["wake"]) && has_any(words, &["me"]));
++    if !asks {
++        return None;
++    }
++    let (time, span) = clock_time(words)?;
++    let seconds = seconds_until(time)?;
++    let label = text_after(words, &["called", "named", "labeled", "labelled"], &span)
++        .unwrap_or_else(|| "Alarm".to_owned());
++    Some(
++        start_timer(format!("Alarm at {}", describe_clock(time)), seconds, Some(&label))
++            .subtitle(format!("Rings in {}", describe_length(round_to_minutes(seconds)))),
++    )
++}
++
++pub fn stopwatch(words: &[String]) -> Option<Action> {
++    if !has_any(words, &["stopwatch"]) {
++        return None;
++    }
++    let (title, request) = if has_any(words, &["pause", "stop"]) {
++        ("Pause Stopwatch", "pause")
++    } else if has_any(words, &["resume", "continue"]) {
++        ("Resume Stopwatch", "resume")
++    } else if has_any(words, &["reset", "clear"]) {
++        ("Reset Stopwatch", "reset")
++    } else if has_any(words, &["lap"]) {
++        ("Stopwatch Lap", "lap")
++    } else {
++        ("Start Stopwatch", "start")
++    };
++    Some(Action::new(title, "timer", &[BAR, "stopwatch", request]))
++}
++
++fn start_timer(title: String, seconds: u64, label: Option<&str>) -> Action {
++    let mut action = Action::new(title, "timer", &[]);
++    action.perform = super::Perform::Command(timer_command(seconds, label));
++    action
++}
++
++/// The command that starts a timer of `seconds` in the bar.
++pub fn timer_command(seconds: u64, label: Option<&str>) -> Vec<String> {
++    let mut command = vec![
++        BAR.to_owned(),
++        "timer".to_owned(),
++        "start".to_owned(),
++        format!("{seconds}s"),
++    ];
++    if let Some(label) = label {
++        command.extend(["--label".to_owned(), label.to_owned()]);
++    }
++    command
++}
++
++/// When a reminder is due: `in 10 minutes` or `at 5pm`. Gives the seconds until then, the
++/// words that said it, and the time in words.
++fn when(words: &[String]) -> Option<(u64, Range<usize>, String)> {
++    if let Some((seconds, span)) = duration(words) {
++        return Some((seconds, span, format!("In {}", describe_length(seconds))));
++    }
++    let (time, span) = clock_time(words)?;
++    Some((seconds_until(time)?, span, format!("At {}", describe_clock(time))))
++}
++
++/// Seconds from now to the next `time` on the clock, today or tomorrow.
++fn seconds_until(time: ClockTime) -> Option<u64> {
++    let now = Zoned::now();
++    let clock = Time::new(i8::try_from(time.hour).ok()?, i8::try_from(time.minute).ok()?, 0, 0)
++        .ok()?;
++    let mut due = now.date().to_datetime(clock).to_zoned(now.time_zone().clone()).ok()?;
++    if due <= now {
++        due = due.checked_add(1.day()).ok()?;
++    }
++    u64::try_from(due.timestamp().as_second() - now.timestamp().as_second()).ok()
++}
++
++fn capitalized(text: &str) -> String {
++    let mut characters = text.chars();
++    characters.next().map_or_else(String::new, |first| {
++        first.to_uppercase().chain(characters).collect()
++    })
++}
++
++fn round_to_minutes(seconds: u64) -> u64 {
++    (seconds + 30) / 60 * 60
++}
++
++fn has_any(words: &[String], wanted: &[&str]) -> bool {
++    words.iter().any(|word| wanted.contains(&word.as_str()))
++}
++
++/// The words after a marker, the markers tried in order, without the time they gave (`span`)
++/// or the word that joined it: `to call mom in 10 min` → `call mom`.
++fn text_after(words: &[String], markers: &[&str], span: &Range<usize>) -> Option<String> {
++    let start = markers.iter().find_map(|marker| {
++        (0..words.len()).find(|at| {
++            words[*at] == *marker && !span.contains(at) && !span.contains(&(at + 1))
++        })
++    })? + 1;
++    let joiner_before_span = span.start.checked_sub(1).filter(|before| {
++        words
++            .get(*before)
++            .is_some_and(|word| TIME_JOINERS.contains(&word.as_str()))
++    });
++    let kept: Vec<&str> = words
++        .iter()
++        .enumerate()
++        .skip(start)
++        .filter(|(at, _)| !span.contains(at) && Some(*at) != joiner_before_span)
++        .map(|(_, word)| word.as_str())
++        .collect();
++    (!kept.is_empty()).then(|| kept.join(" "))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{super::words::words, *};
++
++    fn label(action: &Action) -> Option<&str> {
++        let at = action.command().iter().position(|part| part == "--label")?;
++        action.command().get(at + 1).map(String::as_str)
++    }
++
++    #[test]
++    fn timers_read_their_length_and_label() {
++        let tea = timer(&words("set a timer for 3 min called tea")).unwrap_or_else(|| {
++            panic!("no timer");
++        });
++        assert_eq!(tea.command()[3], "180s");
++        assert_eq!(label(&tea), Some("tea"));
++        let pasta = timer(&words("10 minute timer for pasta"));
++        assert_eq!(pasta.as_ref().and_then(label), Some("pasta"));
++        let plain = timer(&words("timer 2mins"));
++        assert_eq!(plain.as_ref().and_then(label), None);
++        assert_eq!(
++            timer(&words("cancel timer")).map(|action| action.command().to_vec()),
++            Some(vec!["crownbar".into(), "timer".into(), "cancel".into()])
++        );
++        for query in ["create a timer", "make timer", "timer", "new timer called tea"] {
++            let picks = timer(&words(query))
++                .is_some_and(|action| matches!(action.perform, super::super::Perform::PickTimer { .. }));
++            assert!(picks, "{query}");
++        }
++    }
++
++    #[test]
++    fn reminders_keep_the_task_without_the_time() {
++        for query in [
++            "remind me to call mom in 10 minutes",
++            "remind me in 10 minutes to call mom",
++        ] {
++            let action = reminder(&words(query));
++            assert_eq!(action.as_ref().and_then(label), Some("call mom"), "{query}");
++            assert_eq!(action.map(|action| action.command()[3].clone()), Some("600s".into()));
++        }
++        assert!(reminder(&words("remind me")).is_none());
++        assert_eq!(
++            reminder(&words("remind me to stretch")).map(|action| action.perform),
++            Some(super::super::Perform::PickTimer {
++                heading: "Remind me to stretch".into(),
++                label: Some("stretch".into())
++            })
++        );
++    }
++
++    #[test]
++    fn alarms_ring_at_the_next_such_time() {
++        let action = alarm(&words("alarm at 7am"));
++        assert_eq!(action.as_ref().and_then(label), Some("Alarm"));
++        let seconds: u64 = action
++            .map(|action| action.command()[3].trim_end_matches('s').parse().unwrap_or(0))
++            .unwrap_or(0);
++        assert!((1..=86_400).contains(&seconds));
++    }
++}
+diff --git a/src/actions/words.rs b/src/actions/words.rs
+new file mode 100644
+index 0000000..0ae86a0
+--- /dev/null
++++ b/src/actions/words.rs
+@@ -0,0 +1,281 @@
++//! Reading the words of a request: amounts of time (`2 mins`, `1h30m`, `half an hour`,
++//! `twenty five minutes`) and times of day (`7am`, `6:30 pm`, `19:00`, `noon`).
++
++use std::ops::Range;
++
++/// Phrases read as plainer ones before the words are split.
++const PHRASES: &[(&str, &str)] = &[
++    ("an hour and a half", "90 minutes"),
++    ("a minute and a half", "90 seconds"),
++    ("half an hour", "30 minutes"),
++    ("half a minute", "30 seconds"),
++    ("quarter of an hour", "15 minutes"),
++    ("a quarter hour", "15 minutes"),
++    ("quarter hour", "15 minutes"),
++    ("wi-fi", "wifi"),
++    ("a.m.", "am"),
++    ("p.m.", "pm"),
++];
++
++const ONES: &[(&str, u32)] = &[
++    ("a", 1),
++    ("an", 1),
++    ("one", 1),
++    ("two", 2),
++    ("three", 3),
++    ("four", 4),
++    ("five", 5),
++    ("six", 6),
++    ("seven", 7),
++    ("eight", 8),
++    ("nine", 9),
++    ("ten", 10),
++    ("eleven", 11),
++    ("twelve", 12),
++    ("thirteen", 13),
++    ("fourteen", 14),
++    ("fifteen", 15),
++    ("sixteen", 16),
++    ("seventeen", 17),
++    ("eighteen", 18),
++    ("nineteen", 19),
++];
++const TENS: &[(&str, u32)] = &[
++    ("twenty", 20),
++    ("thirty", 30),
++    ("forty", 40),
++    ("fifty", 50),
++    ("sixty", 60),
++    ("ninety", 90),
++];
++
++const SECOND_UNITS: &[&str] = &["s", "sec", "secs", "second", "seconds"];
++const MINUTE_UNITS: &[&str] = &["m", "min", "mins", "minute", "minutes"];
++const HOUR_UNITS: &[&str] = &["h", "hr", "hrs", "hour", "hours"];
++
++/// The query in lowercase words, with numbers split from the letters around them: `2mins`
++/// → `2 mins`, `1h30m` → `1 h 30 m`, `7:30pm` → `7:30 pm`.
++pub fn words(query: &str) -> Vec<String> {
++    let mut text = query.to_lowercase();
++    for (phrase, plain) in PHRASES {
++        text = text.replace(phrase, plain);
++    }
++    let mut spaced = String::with_capacity(text.len() + 8);
++    let mut previous: Option<char> = None;
++    for character in text.chars() {
++        if let Some(before) = previous {
++            let number_to_letter = (before.is_ascii_digit() && character.is_alphabetic())
++                || (before.is_alphabetic() && character.is_ascii_digit());
++            if number_to_letter {
++                spaced.push(' ');
++            }
++        }
++        let kept = character.is_alphanumeric() || matches!(character, ':' | '.' | '%' | '\'');
++        spaced.push(if kept { character } else { ' ' });
++        previous = Some(character);
++    }
++    spaced
++        .split_whitespace()
++        .map(|word| word.trim_matches(|c: char| c == '.' || c == '\''))
++        .filter(|word| !word.is_empty())
++        .map(str::to_owned)
++        .collect()
++}
++
++/// A number at `at`, as digits or words (`25`, `1.5`, `twenty five`, `a`), and how many words
++/// it took.
++fn number(words: &[String], at: usize) -> Option<(f64, usize)> {
++    let word = words.get(at)?;
++    if let Ok(value) = word.parse::<f64>() {
++        return Some((value, 1));
++    }
++    let lookup = |table: &[(&str, u32)], word: &str| {
++        table
++            .iter()
++            .find(|(name, _)| *name == word)
++            .map(|(_, value)| *value)
++    };
++    if let Some(tens) = lookup(TENS, word) {
++        let ones = words
++            .get(at + 1)
++            .and_then(|next| lookup(ONES, next))
++            .filter(|ones| *ones < 10);
++        return Some(match ones {
++            Some(ones) => (f64::from(tens + ones), 2),
++            None => (f64::from(tens), 1),
++        });
++    }
++    lookup(ONES, word).map(|value| (f64::from(value), 1))
++}
++
++fn unit_seconds(word: &str) -> Option<f64> {
++    if SECOND_UNITS.contains(&word) {
++        Some(1.0)
++    } else if MINUTE_UNITS.contains(&word) {
++        Some(60.0)
++    } else if HOUR_UNITS.contains(&word) {
++        Some(3600.0)
++    } else {
++        None
++    }
++}
++
++/// The first amount of time in the words, in whole seconds, and the words it spans:
++/// `1 hour and 30 minutes` is one amount.
++pub fn duration(words: &[String]) -> Option<(u64, Range<usize>)> {
++    (0..words.len()).find_map(|start| {
++        let mut at = start;
++        let mut seconds = 0.0;
++        let mut end = None;
++        while let Some((value, length)) = number(words, at) {
++            let Some(unit) = words.get(at + length).and_then(|word| unit_seconds(word)) else {
++                break;
++            };
++            seconds += value * unit;
++            at += length + 1;
++            end = Some(at);
++            if words.get(at).is_some_and(|word| word == "and") {
++                at += 1;
++            }
++        }
++        let end = end?;
++        // Rounding a whole number of seconds; a timer of more than a year is not one.
++        let whole = seconds.round();
++        (1.0..31_536_000.0)
++            .contains(&whole)
++            .then_some((whole as u64, start..end))
++    })
++}
++
++/// A time of day, as hours (0–23) and minutes.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct ClockTime {
++    pub hour: u8,
++    pub minute: u8,
++}
++
++/// The first time of day in the words and the words it spans. A bare number counts only
++/// after `at` (`at 7`), so that `7 minutes` is not seven o'clock.
++pub fn clock_time(words: &[String]) -> Option<(ClockTime, Range<usize>)> {
++    (0..words.len()).find_map(|at| {
++        let word = words[at].as_str();
++        match word {
++            "noon" | "midday" => return Some((ClockTime { hour: 12, minute: 0 }, at..at + 1)),
++            "midnight" => return Some((ClockTime { hour: 0, minute: 0 }, at..at + 1)),
++            _ => {}
++        }
++        let (hour, minute, has_colon) = match word.split_once(':') {
++            Some((hour, minute)) if minute.len() == 2 => {
++                (hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?, true)
++            }
++            Some(_) => return None,
++            None => (word.parse::<u8>().ok()?, 0, false),
++        };
++        let meridiem = words
++            .get(at + 1)
++            .map(String::as_str)
++            .filter(|next| matches!(*next, "am" | "pm"));
++        let after_at = at > 0 && words[at - 1] == "at";
++        let followed_by_unit = words
++            .get(at + 1)
++            .is_some_and(|next| unit_seconds(next).is_some());
++        if followed_by_unit || !(has_colon || meridiem.is_some() || after_at) || minute > 59 {
++            return None;
++        }
++        let hour = match meridiem {
++            Some(_) if hour == 0 || hour > 12 => return None,
++            Some("am") => hour % 12,
++            Some(_) => hour % 12 + 12,
++            None if hour < 24 => hour,
++            None => return None,
++        };
++        let end = at + 1 + usize::from(meridiem.is_some());
++        Some((ClockTime { hour, minute }, at..end))
++    })
++}
++
++/// `90` → `1 minute 30 seconds`, `7200` → `2 hours`.
++pub fn describe_length(seconds: u64) -> String {
++    let parts = [
++        (seconds / 3600, "hour"),
++        (seconds % 3600 / 60, "minute"),
++        (seconds % 60, "second"),
++    ];
++    let named: Vec<String> = parts
++        .iter()
++        .filter(|(count, _)| *count > 0)
++        .map(|(count, name)| {
++            let plural = if *count == 1 { "" } else { "s" };
++            format!("{count} {name}{plural}")
++        })
++        .collect();
++    named.join(" ")
++}
++
++/// `7:05 AM`.
++pub fn describe_clock(time: ClockTime) -> String {
++    let hour = match time.hour % 12 {
++        0 => 12,
++        other => other,
++    };
++    let meridiem = if time.hour < 12 { "AM" } else { "PM" };
++    format!("{hour}:{:02} {meridiem}", time.minute)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn seconds(query: &str) -> Option<u64> {
++        duration(&words(query)).map(|(seconds, _)| seconds)
++    }
++
++    fn clock(query: &str) -> Option<(u8, u8)> {
++        clock_time(&words(query)).map(|(time, _)| (time.hour, time.minute))
++    }
++
++    #[test]
++    fn words_split_numbers_from_units() {
++        assert_eq!(words("Create a timer for 2mins"), [
++            "create", "a", "timer", "for", "2", "mins"
++        ]);
++        assert_eq!(words("1h30m"), ["1", "h", "30", "m"]);
++        assert_eq!(words("7:30pm!"), ["7:30", "pm"]);
++        assert_eq!(words("Turn off Wi-Fi"), ["turn", "off", "wifi"]);
++    }
++
++    #[test]
++    fn amounts_of_time() {
++        assert_eq!(seconds("create a timer for 2mins"), Some(120));
++        assert_eq!(seconds("timer 90s"), Some(90));
++        assert_eq!(seconds("1h30m"), Some(5400));
++        assert_eq!(seconds("1 hour and 15 minutes"), Some(4500));
++        assert_eq!(seconds("half an hour"), Some(1800));
++        assert_eq!(seconds("twenty five minutes"), Some(1500));
++        assert_eq!(seconds("a minute"), Some(60));
++        assert_eq!(seconds("1.5 hours"), Some(5400));
++        assert_eq!(seconds("timer"), None);
++        assert_eq!(seconds("a cat"), None);
++    }
++
++    #[test]
++    fn times_of_day() {
++        assert_eq!(clock("alarm at 7am"), Some((7, 0)));
++        assert_eq!(clock("wake me up at 6:30 pm"), Some((18, 30)));
++        assert_eq!(clock("at 19:00"), Some((19, 0)));
++        assert_eq!(clock("at 7"), Some((7, 0)));
++        assert_eq!(clock("12 am"), Some((0, 0)));
++        assert_eq!(clock("noon"), Some((12, 0)));
++        assert_eq!(clock("in 7 minutes"), None);
++        assert_eq!(clock("7 cats"), None);
++        assert_eq!(clock("at 25:00"), None);
++    }
++
++    #[test]
++    fn lengths_and_times_read_naturally() {
++        assert_eq!(describe_length(120), "2 minutes");
++        assert_eq!(describe_length(3661), "1 hour 1 minute 1 second");
++        assert_eq!(describe_clock(ClockTime { hour: 0, minute: 5 }), "12:05 AM");
++        assert_eq!(describe_clock(ClockTime { hour: 18, minute: 30 }), "6:30 PM");
++    }
++}
+diff --git a/src/actions/world_clock.rs b/src/actions/world_clock.rs
+new file mode 100644
+index 0000000..93dcac3
+--- /dev/null
++++ b/src/actions/world_clock.rs
+@@ -0,0 +1,140 @@
++//! `time in tokyo`, `what time is it in new york`, `london time`: the time there, from the
++//! system time zone database.
++
++use jiff::{Zoned, tz};
++
++use super::Action;
++
++/// Places people type that are not the name of a zone city.
++const PLACES: &[(&str, &str)] = &[
++    ("india", "Asia/Kolkata"),
++    ("delhi", "Asia/Kolkata"),
++    ("new delhi", "Asia/Kolkata"),
++    ("mumbai", "Asia/Kolkata"),
++    ("bangalore", "Asia/Kolkata"),
++    ("bengaluru", "Asia/Kolkata"),
++    ("japan", "Asia/Tokyo"),
++    ("china", "Asia/Shanghai"),
++    ("beijing", "Asia/Shanghai"),
++    ("uk", "Europe/London"),
++    ("england", "Europe/London"),
++    ("germany", "Europe/Berlin"),
++    ("france", "Europe/Paris"),
++    ("spain", "Europe/Madrid"),
++    ("italy", "Europe/Rome"),
++    ("australia", "Australia/Sydney"),
++    ("california", "America/Los_Angeles"),
++    ("san francisco", "America/Los_Angeles"),
++    ("sf", "America/Los_Angeles"),
++    ("la", "America/Los_Angeles"),
++    ("seattle", "America/Los_Angeles"),
++    ("boston", "America/New_York"),
++    ("nyc", "America/New_York"),
++    ("washington", "America/New_York"),
++    ("texas", "America/Chicago"),
++    ("austin", "America/Chicago"),
++    ("dallas", "America/Chicago"),
++    ("utc", "UTC"),
++    ("gmt", "UTC"),
++];
++
++pub fn time_in(words: &[String]) -> Option<Action> {
++    let at = words.iter().position(|word| word == "time")?;
++    let place_words = match words.iter().skip(at).position(|word| word == "in") {
++        Some(offset) => &words[at + offset + 1..],
++        None => &words[..at],
++    };
++    let place = place_words.join(" ");
++    let (zone_name, here) = zone_for(&place)?;
++    let now = Zoned::now();
++    let there = now.with_time_zone(tz::db().get(&zone_name).ok()?);
++    let time = there.strftime("%-I:%M %p").to_string();
++    let day = there.strftime("%A %-d %B").to_string();
++    let difference = describe_difference(
++        there.offset().seconds() - now.offset().seconds(),
++    );
++    Some(
++        Action::new(time.clone(), "clock", &["wl-copy", &time])
++            .subtitle(format!("{here} · {day} · {difference}"))
++            .verb("Copy"),
++    )
++}
++
++/// The zone for a place, and the place's name as it reads best.
++fn zone_for(place: &str) -> Option<(String, String)> {
++    let place = place.trim();
++    if place.len() < 2 {
++        return None;
++    }
++    if let Some((_, zone)) = PLACES.iter().find(|(name, _)| *name == place) {
++        return Some(((*zone).to_owned(), title_case(place)));
++    }
++    tz::db().available().find_map(|name| {
++        let name = name.as_str();
++        let city = name.rsplit('/').next()?.replace('_', " ");
++        (city.to_lowercase() == place).then(|| (name.to_owned(), city))
++    })
++}
++
++fn describe_difference(seconds: i32) -> String {
++    if seconds == 0 {
++        return "Same time as here".to_owned();
++    }
++    let hours = f64::from(seconds.abs()) / 3600.0;
++    let amount = if hours.fract() == 0.0 {
++        format!("{hours:.0}")
++    } else {
++        format!("{hours:.1}")
++    };
++    let side = if seconds > 0 { "ahead" } else { "behind" };
++    let unit = if amount == "1" { "hour" } else { "hours" };
++    format!("{amount} {unit} {side}")
++}
++
++fn title_case(text: &str) -> String {
++    if text.len() <= 3 {
++        return text.to_uppercase();
++    }
++    text.split(' ')
++        .map(|word| {
++            let mut characters = word.chars();
++            characters.next().map_or_else(String::new, |first| {
++                first.to_uppercase().chain(characters).collect()
++            })
++        })
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{super::words::words, *};
++
++    #[test]
++    fn places_find_their_zone() {
++        let zone = |place| zone_for(place).map(|(zone, _)| zone);
++        assert_eq!(zone("tokyo"), Some("Asia/Tokyo".into()));
++        assert_eq!(zone("new york"), Some("America/New_York".into()));
++        assert_eq!(zone("india"), Some("Asia/Kolkata".into()));
++        assert_eq!(zone("atlantis"), None);
++    }
++
++    #[test]
++    fn questions_about_time_find_the_place() {
++        for query in ["time in tokyo", "what time is it in tokyo", "tokyo time"] {
++            let action = time_in(&words(query));
++            assert!(
++                action.is_some_and(|action| action.subtitle.starts_with("Tokyo")),
++                "{query}"
++            );
++        }
++        assert!(time_in(&words("timer 5 min")).is_none());
++    }
++
++    #[test]
++    fn differences_read_naturally() {
++        assert_eq!(describe_difference(0), "Same time as here");
++        assert_eq!(describe_difference(3600), "1 hour ahead");
++        assert_eq!(describe_difference(-19_800), "5.5 hours behind");
++    }
++}
+diff --git a/src/calculator/format.rs b/src/calculator/format.rs
+new file mode 100644
+index 0000000..e2bac7a
+--- /dev/null
++++ b/src/calculator/format.rs
+@@ -0,0 +1,27 @@
++/// Digits after the point, before trailing zeros go.
++const DECIMALS: usize = 10;
++
++/// `2`, `0.3333333333`, `1e21`: no trailing zeros and no `-0`.
++pub fn format_number(value: f64) -> String {
++    if value == 0.0 {
++        return "0".to_owned();
++    }
++    if value.abs() >= 1e15 || value.abs() < 1e-9 {
++        return format!("{value:e}");
++    }
++    let text = format!("{value:.DECIMALS$}");
++    text.trim_end_matches('0').trim_end_matches('.').to_owned()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn numbers_lose_trailing_zeros() {
++        assert_eq!(format_number(2.0), "2");
++        assert_eq!(format_number(0.5), "0.5");
++        assert_eq!(format_number(1.0 / 3.0), "0.3333333333");
++        assert_eq!(format_number(-0.0), "0");
++    }
++}
+diff --git a/src/calculator/mod.rs b/src/calculator/mod.rs
+new file mode 100644
+index 0000000..9ed2420
+--- /dev/null
++++ b/src/calculator/mod.rs
+@@ -0,0 +1,33 @@
++//! Answers a query that is arithmetic, like Spotlight: `1+1` gives `2`.
++
++mod format;
++mod parse;
++
++pub use format::format_number;
++pub use parse::evaluate;
++
++/// The answer to `query` as text, when the query is arithmetic with at least one operator.
++pub fn answer(query: &str) -> Option<String> {
++    let has_digit = query.chars().any(|character| character.is_ascii_digit());
++    let has_operator = query
++        .chars()
++        .any(|character| "+-*/%^x×÷()".contains(character));
++    if !has_digit || !has_operator {
++        return None;
++    }
++    evaluate(query).map(format_number)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn arithmetic_gets_an_answer_and_plain_text_does_not() {
++        assert_eq!(answer("1+1").as_deref(), Some("2"));
++        assert_eq!(answer("2 x 3").as_deref(), Some("6"));
++        assert_eq!(answer("firefox"), None);
++        assert_eq!(answer("42"), None);
++        assert_eq!(answer("1/0"), None);
++    }
++}
+diff --git a/src/calculator/parse.rs b/src/calculator/parse.rs
+new file mode 100644
+index 0000000..98cc8e7
+--- /dev/null
++++ b/src/calculator/parse.rs
+@@ -0,0 +1,130 @@
++//! A recursive-descent parser for arithmetic, lowest precedence first:
++//!
++//! ```text
++//! sum     = product (("+" | "-") product)*
++//! product = power (("*" | "x" | "×" | "/" | "÷" | "%") power)*
++//! power   = unary ("^" power)?          right-associative
++//! unary   = "-" unary | "+" unary | atom
++//! atom    = number | "(" sum ")"
++//! ```
++
++use std::{iter::Peekable, str::Chars};
++
++/// The value of `expression`, or `None` when it is not arithmetic or has no finite value.
++pub fn evaluate(expression: &str) -> Option<f64> {
++    let mut parser = Parser {
++        input: expression.chars().peekable(),
++    };
++    let value = parser.sum()?;
++    parser.skip_spaces();
++    (parser.input.peek().is_none() && value.is_finite()).then_some(value)
++}
++
++struct Parser<'text> {
++    input: Peekable<Chars<'text>>,
++}
++
++impl Parser<'_> {
++    fn sum(&mut self) -> Option<f64> {
++        let mut value = self.product()?;
++        loop {
++            match self.next_operator(&['+', '-']) {
++                Some('+') => value += self.product()?,
++                Some(_) => value -= self.product()?,
++                None => return Some(value),
++            }
++        }
++    }
++
++    fn product(&mut self) -> Option<f64> {
++        let mut value = self.power()?;
++        loop {
++            match self.next_operator(&['*', 'x', '×', '/', '÷', '%']) {
++                Some('/' | '÷') => value /= self.power()?,
++                Some('%') => value %= self.power()?,
++                Some(_) => value *= self.power()?,
++                None => return Some(value),
++            }
++        }
++    }
++
++    fn power(&mut self) -> Option<f64> {
++        let base = self.unary()?;
++        if self.next_operator(&['^']).is_some() {
++            return Some(base.powf(self.power()?));
++        }
++        Some(base)
++    }
++
++    fn unary(&mut self) -> Option<f64> {
++        match self.next_operator(&['-', '+']) {
++            Some('-') => Some(-self.unary()?),
++            Some(_) => self.unary(),
++            None => self.atom(),
++        }
++    }
++
++    fn atom(&mut self) -> Option<f64> {
++        self.skip_spaces();
++        if self.next_operator(&['(']).is_some() {
++            let value = self.sum()?;
++            return self.next_operator(&[')']).map(|_| value);
++        }
++        let mut digits = String::new();
++        while let Some(&character) = self.input.peek() {
++            if !(character.is_ascii_digit() || character == '.' || character == ',') {
++                break;
++            }
++            if character != ',' {
++                digits.push(character);
++            }
++            self.input.next();
++        }
++        digits.parse().ok()
++    }
++
++    fn next_operator(&mut self, operators: &[char]) -> Option<char> {
++        self.skip_spaces();
++        let character = *self.input.peek()?;
++        operators.contains(&character).then(|| {
++            self.input.next();
++            character
++        })
++    }
++
++    fn skip_spaces(&mut self) {
++        while self
++            .input
++            .peek()
++            .is_some_and(|character| character.is_whitespace())
++        {
++            self.input.next();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn precedence_parentheses_and_unary_minus() {
++        assert_eq!(evaluate("1+1"), Some(2.0));
++        assert_eq!(evaluate("2+3*4"), Some(14.0));
++        assert_eq!(evaluate("(2+3)*4"), Some(20.0));
++        assert_eq!(evaluate("2^3^2"), Some(512.0));
++        assert_eq!(evaluate("-3 + 5"), Some(2.0));
++        assert_eq!(evaluate("10 % 4"), Some(2.0));
++        assert_eq!(evaluate("1,000 / 8"), Some(125.0));
++        assert_eq!(evaluate("7 ÷ 2"), Some(3.5));
++    }
++
++    #[test]
++    fn text_and_broken_expressions_have_no_value() {
++        assert_eq!(evaluate("hello"), None);
++        assert_eq!(evaluate("1+"), None);
++        assert_eq!(evaluate("(1+2"), None);
++        assert_eq!(evaluate("1/0"), None);
++        assert_eq!(evaluate("2 3"), None);
++    }
++}
+diff --git a/src/catalog/scan.rs b/src/catalog/scan.rs
+index 4fb63bc..5db5748 100644
+--- a/src/catalog/scan.rs
++++ b/src/catalog/scan.rs
+@@ -8,6 +8,7 @@ use super::{AppEntry, DESKTOP_EXTENSION, DesktopId, entry::Environment};
+ use crate::util::locale;
+ 
+ const MAX_DEPTH: usize = 4;
++const APP_BUNDLE_EXTENSION: &str = "app";
+ 
+ /// Every application shown in launchers, the first directory shadowing the later ones.
+ pub fn scan(dirs: &[PathBuf]) -> Vec<AppEntry> {
+@@ -37,6 +38,16 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<AppEntry> {
+         .collect()
+ }
+ 
++/// A desktop file directly inside a `<Name>.app` bundle keeps its own file name as its id, so
++/// the bundle shadows the same app in the XDG folders instead of listing it twice.
++fn bundle_desktop_id(path: &Path) -> Option<DesktopId> {
++    let bundle = path.parent()?;
++    if bundle.extension()? != APP_BUNDLE_EXTENSION {
++        return None;
++    }
++    DesktopId::from_relative(Path::new(path.file_name()?))
++}
++
+ fn collect(root: &Path, dir: &Path, depth: usize, files: &mut Vec<(DesktopId, PathBuf)>) {
+     let Ok(listing) = fs::read_dir(dir) else {
+         return;
+@@ -49,10 +60,11 @@ fn collect(root: &Path, dir: &Path, depth: usize, files: &mut Vec<(DesktopId, Pa
+         } else if path
+             .extension()
+             .is_some_and(|extension| extension == DESKTOP_EXTENSION)
+-            && let Some(id) = path
+-                .strip_prefix(root)
+-                .ok()
+-                .and_then(DesktopId::from_relative)
++            && let Some(id) = bundle_desktop_id(&path).or_else(|| {
++                path.strip_prefix(root)
++                    .ok()
++                    .and_then(DesktopId::from_relative)
++            })
+         {
+             files.push((id, path));
+         }
+@@ -104,4 +116,14 @@ mod tests {
+             .find(|entry| entry.id.as_str() == "app.desktop");
+         assert_eq!(app.map(|entry| entry.path.starts_with(&user.0)), Some(true));
+     }
++
++    #[test]
++    fn a_bundle_keeps_the_desktop_id_and_shadows_the_xdg_entry() {
++        let applications = Installed::new("bundles", &[("App.app/app.desktop", APP)]);
++        let system = Installed::new("bundled-system", &[("app.desktop", APP)]);
++        let entries = scan(&[applications.0.clone(), system.0.clone()]);
++        assert_eq!(entries.len(), 1);
++        assert_eq!(entries[0].id.as_str(), "app.desktop");
++        assert!(entries[0].path.starts_with(&applications.0));
++    }
+ }
+diff --git a/src/clipboard/link.rs b/src/clipboard/link.rs
+new file mode 100644
+index 0000000..975e5cc
+--- /dev/null
++++ b/src/clipboard/link.rs
+@@ -0,0 +1,97 @@
++use std::{io, thread, time::Duration};
++
++use crownos_clipboard::{Changed, EntrySummary, protocol};
++use crownos_ipc::adapter::tokio::AsyncClient;
++use tokio::sync::{
++    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
++    watch,
++};
++
++/// How long to wait before connecting again to a clipboard service that is not running.
++const RECONNECT_AFTER: Duration = Duration::from_secs(5);
++
++/// What the launcher asks of the clipboard service.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ClipboardCommand {
++    /// Makes entry `id` the clipboard again.
++    Select(u64),
++}
++
++/// One crownos-clipboard connection for every launcher window: the history as the service last
++/// told it, newest first, and the commands to send.
++#[derive(Clone)]
++pub struct ClipboardLink {
++    commands: UnboundedSender<ClipboardCommand>,
++    history: watch::Receiver<Vec<EntrySummary>>,
++}
++
++impl ClipboardLink {
++    /// Connects on a thread of its own, which runs as long as the process.
++    pub fn start() -> io::Result<Self> {
++        let (commands, inbox) = unbounded_channel();
++        let (history, followed) = watch::channel(Vec::new());
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()?;
++        thread::Builder::new()
++            .name("crownlauncher-clipboard".into())
++            .spawn(move || runtime.block_on(run(history, inbox)))?;
++        Ok(Self {
++            commands,
++            history: followed,
++        })
++    }
++
++    pub fn commands(&self) -> UnboundedSender<ClipboardCommand> {
++        self.commands.clone()
++    }
++
++    pub fn subscribe(&self) -> watch::Receiver<Vec<EntrySummary>> {
++        self.history.clone()
++    }
++}
++
++/// Follows the service, and connects again after it stops, until the launcher has no use for
++/// it.
++async fn run(
++    history: watch::Sender<Vec<EntrySummary>>,
++    mut commands: UnboundedReceiver<ClipboardCommand>,
++) {
++    loop {
++        match follow(&history, &mut commands).await {
++            Ok(()) => return,
++            Err(error) => {
++                log::debug!("clipboard history unavailable: {error}");
++                history.send_replace(Vec::new());
++                tokio::time::sleep(RECONNECT_AFTER).await;
++            }
++        }
++    }
++}
++
++async fn follow(
++    history: &watch::Sender<Vec<EntrySummary>>,
++    commands: &mut UnboundedReceiver<ClipboardCommand>,
++) -> Result<(), crownos_ipc::Error> {
++    let mut client = AsyncClient::connect(crownos_clipboard::SERVICE)?;
++    client.subscribe::<Changed>().await?;
++    loop {
++        let entries = client
++            .call::<protocol::list>(&protocol::list {}, Vec::new())
++            .await?;
++        history.send_replace(entries);
++        tokio::select! {
++            changed = client.next_event::<Changed>() => {
++                changed?;
++            }
++            command = commands.recv() => match command {
++                Some(ClipboardCommand::Select(id)) => {
++                    client
++                        .call::<protocol::select>(&protocol::select { id }, Vec::new())
++                        .await?;
++                }
++                None => return Ok(()),
++            },
++        }
++    }
++}
+diff --git a/src/clipboard/mod.rs b/src/clipboard/mod.rs
+new file mode 100644
+index 0000000..229a8cc
+--- /dev/null
++++ b/src/clipboard/mod.rs
+@@ -0,0 +1,115 @@
++//! Clipboard history in the launcher: the last copies, kept by crownos-clipboard, found as the
++//! person types or listed alone with Super+C. Picking one makes it the clipboard again.
++
++mod link;
++
++pub use crownos_clipboard::EntrySummary;
++pub use link::{ClipboardCommand, ClipboardLink};
++
++/// The longest title a copy shows, in characters, on one line.
++const TITLE_CHARS: usize = 90;
++/// Copies the search shows among the other results; the clipboard view shows them all.
++pub const IN_SEARCH: usize = 3;
++
++/// The copies whose text has every word of `query`, newest first. An empty query keeps every
++/// copy. A copy with no text (a picture) matches only an empty query or a type word: `image`.
++pub fn matching<'history>(
++    history: &'history [EntrySummary],
++    query: &str,
++) -> Vec<&'history EntrySummary> {
++    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
++    history
++        .iter()
++        .filter(|entry| {
++            let text = format!("{} {}", entry.preview, kind(entry)).to_lowercase();
++            words.iter().all(|word| text.contains(word.as_str()))
++        })
++        .collect()
++}
++
++/// The copy on one line, short enough for a row: `fn main() {  let x = 1; …`.
++pub fn title(entry: &EntrySummary) -> String {
++    if entry.preview.trim().is_empty() {
++        return format!("{} copy", capitalized(kind(entry)));
++    }
++    let line = entry.preview.split_whitespace().collect::<Vec<_>>().join(" ");
++    if line.chars().count() > TITLE_CHARS {
++        let cut: String = line.chars().take(TITLE_CHARS).collect();
++        format!("{cut}…")
++    } else {
++        line
++    }
++}
++
++/// What the copy is and how big: `Text · 2 KB`.
++pub fn detail(entry: &EntrySummary) -> String {
++    format!("{} · {}", capitalized(kind(entry)), size(entry.bytes))
++}
++
++/// `text`, `image`, `file` or `data`, from the formats the copy was offered in.
++fn kind(entry: &EntrySummary) -> &'static str {
++    let has = |prefix: &str| entry.mimes.iter().any(|mime| mime.starts_with(prefix));
++    if has("text/uri-list") {
++        "file"
++    } else if has("image/") {
++        "image"
++    } else if has("text/") || !entry.preview.is_empty() {
++        "text"
++    } else {
++        "data"
++    }
++}
++
++fn size(bytes: u64) -> String {
++    match bytes {
++        0..1024 => format!("{bytes} bytes"),
++        1024..1_048_576 => format!("{} KB", bytes.div_ceil(1024)),
++        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
++    }
++}
++
++fn capitalized(word: &str) -> String {
++    let mut characters = word.chars();
++    characters.next().map_or_else(String::new, |first| {
++        first.to_uppercase().chain(characters).collect()
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry(id: u64, preview: &str, mime: &str, bytes: u64) -> EntrySummary {
++        EntrySummary {
++            id,
++            mimes: vec![mime.to_owned()],
++            bytes,
++            preview: preview.to_owned(),
++        }
++    }
++
++    #[test]
++    fn words_find_copies_and_pictures_match_their_kind() {
++        let history = [
++            entry(3, "ssh admin@example.org", "text/plain", 21),
++            entry(2, "", "image/png", 40_000),
++            entry(1, "Meeting notes for Monday", "text/plain", 24),
++        ];
++        let ids = |query| matching(&history, query).iter().map(|entry| entry.id).collect::<Vec<_>>();
++        assert_eq!(ids(""), [3, 2, 1]);
++        assert_eq!(ids("monday notes"), [1]);
++        assert_eq!(ids("SSH"), [3]);
++        assert_eq!(ids("image"), [2]);
++        assert!(ids("nothing like this").is_empty());
++    }
++
++    #[test]
++    fn titles_fit_one_line() {
++        let long = "word ".repeat(40);
++        let title = title(&entry(1, &long, "text/plain", 200));
++        assert!(title.ends_with('…'));
++        assert_eq!(title.chars().count(), TITLE_CHARS + 1);
++        assert_eq!(super::title(&entry(2, "", "image/png", 9)), "Image copy");
++        assert_eq!(detail(&entry(3, "hi", "text/plain", 2048)), "Text · 2 KB");
++    }
++}
+diff --git a/src/convert/mod.rs b/src/convert/mod.rs
+new file mode 100644
+index 0000000..44a0ee8
+--- /dev/null
++++ b/src/convert/mod.rs
+@@ -0,0 +1,6 @@
++//! Answers a unit conversion, like Spotlight: `10 km in miles`, `72 f to c`, `5 gb in mb`.
++
++mod parse;
++mod units;
++
++pub use parse::convert;
+diff --git a/src/convert/parse.rs b/src/convert/parse.rs
+new file mode 100644
+index 0000000..a9f5233
+--- /dev/null
++++ b/src/convert/parse.rs
+@@ -0,0 +1,73 @@
++use super::units::{Unit, find};
++use crate::calculator::{evaluate, format_number};
++
++/// Words between the amount and the unit it converts to.
++const JOINERS: &[&str] = &[" in ", " to ", " as ", " into "];
++/// Digits after the point an answer keeps, when the value is not tiny.
++const ANSWER_DECIMALS: i32 = 4;
++
++/// `10 km in miles` → `6.2137 mi`. The amount may be arithmetic: `(2+3) kg to lb`.
++pub fn convert(query: &str) -> Option<String> {
++    let lowercase = query.trim().to_lowercase();
++    let (from_text, to_text) = JOINERS
++        .iter()
++        .filter_map(|joiner| lowercase.rfind(joiner).map(|at| (at, joiner.len())))
++        .max_by_key(|(at, _)| *at)
++        .map(|(at, length)| (&lowercase[..at], &lowercase[at + length..]))?;
++    let (amount, from) = amount_and_unit(from_text)?;
++    let to = find(to_text)?;
++    if from.kind != to.kind {
++        return None;
++    }
++    let value = (amount * from.factor + from.offset - to.offset) / to.factor;
++    value
++        .is_finite()
++        .then(|| format!("{} {}", format_answer(value), to.symbol))
++}
++
++/// Splits `10km`, `10 km` or `72 f` into the amount and its unit: the unit is the longest
++/// tail that names one.
++fn amount_and_unit(text: &str) -> Option<(f64, &'static Unit)> {
++    let text = text.trim();
++    let boundaries = text
++        .char_indices()
++        .map(|(at, _)| at)
++        .skip(1)
++        .collect::<Vec<_>>();
++    boundaries.into_iter().find_map(|at| {
++        let unit = find(&text[at..])?;
++        let amount = evaluate(text[..at].trim())?;
++        Some((amount, unit))
++    })
++}
++
++fn format_answer(value: f64) -> String {
++    if value.abs() < 0.01 {
++        return format_number(value);
++    }
++    let scale = 10_f64.powi(ANSWER_DECIMALS);
++    format_number((value * scale).round() / scale)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn units_of_one_kind_convert() {
++        assert_eq!(convert("10 km in miles").as_deref(), Some("6.2137 mi"));
++        assert_eq!(convert("72 f to c").as_deref(), Some("22.2222 °C"));
++        assert_eq!(convert("100c in f").as_deref(), Some("212 °F"));
++        assert_eq!(convert("5 GB in MB").as_deref(), Some("5000 MB"));
++        assert_eq!(convert("2 hours in minutes").as_deref(), Some("120 min"));
++        assert_eq!(convert("(2+3) kg to lb").as_deref(), Some("11.0231 lb"));
++        assert_eq!(convert("1 gib to mib").as_deref(), Some("1024 MiB"));
++    }
++
++    #[test]
++    fn other_queries_are_not_conversions() {
++        assert_eq!(convert("10 km in kg"), None);
++        assert_eq!(convert("log in to wifi"), None);
++        assert_eq!(convert("firefox"), None);
++    }
++}
+diff --git a/src/convert/units.rs b/src/convert/units.rs
+new file mode 100644
+index 0000000..ea973b3
+--- /dev/null
++++ b/src/convert/units.rs
+@@ -0,0 +1,274 @@
++/// What a unit measures; only units of the same kind convert.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Kind {
++    Length,
++    Mass,
++    Volume,
++    Data,
++    Time,
++    Speed,
++    Temperature,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub struct Unit {
++    pub kind: Kind,
++    /// The name an answer shows.
++    pub symbol: &'static str,
++    /// How many of the kind's base unit one of this unit is. Temperature uses `offset` too.
++    pub factor: f64,
++    /// Added after `factor` to reach the base: kelvin = celsius + 273.15.
++    pub offset: f64,
++    pub names: &'static [&'static str],
++}
++
++const fn unit(
++    kind: Kind,
++    symbol: &'static str,
++    factor: f64,
++    names: &'static [&'static str],
++) -> Unit {
++    Unit {
++        kind,
++        symbol,
++        factor,
++        offset: 0.0,
++        names,
++    }
++}
++
++/// Base units: metre, kilogram, litre, byte, second, metre per second, kelvin.
++pub const UNITS: &[Unit] = &[
++    unit(
++        Kind::Length,
++        "mm",
++        0.001,
++        &[
++            "mm",
++            "millimeter",
++            "millimeters",
++            "millimetre",
++            "millimetres",
++        ],
++    ),
++    unit(
++        Kind::Length,
++        "cm",
++        0.01,
++        &[
++            "cm",
++            "centimeter",
++            "centimeters",
++            "centimetre",
++            "centimetres",
++        ],
++    ),
++    unit(
++        Kind::Length,
++        "m",
++        1.0,
++        &["m", "meter", "meters", "metre", "metres"],
++    ),
++    unit(
++        Kind::Length,
++        "km",
++        1000.0,
++        &["km", "kilometer", "kilometers", "kilometre", "kilometres"],
++    ),
++    unit(Kind::Length, "in", 0.0254, &["in", "inch", "inches", "\""]),
++    unit(Kind::Length, "ft", 0.3048, &["ft", "foot", "feet", "'"]),
++    unit(Kind::Length, "yd", 0.9144, &["yd", "yard", "yards"]),
++    unit(Kind::Length, "mi", 1609.344, &["mi", "mile", "miles"]),
++    unit(
++        Kind::Length,
++        "nmi",
++        1852.0,
++        &["nmi", "nautical mile", "nautical miles"],
++    ),
++    unit(
++        Kind::Mass,
++        "mg",
++        0.000_001,
++        &["mg", "milligram", "milligrams"],
++    ),
++    unit(Kind::Mass, "g", 0.001, &["g", "gram", "grams"]),
++    unit(
++        Kind::Mass,
++        "kg",
++        1.0,
++        &["kg", "kilo", "kilos", "kilogram", "kilograms"],
++    ),
++    unit(
++        Kind::Mass,
++        "t",
++        1000.0,
++        &["t", "tonne", "tonnes", "metric ton", "metric tons"],
++    ),
++    unit(
++        Kind::Mass,
++        "oz",
++        0.028_349_523_125,
++        &["oz", "ounce", "ounces"],
++    ),
++    unit(
++        Kind::Mass,
++        "lb",
++        0.453_592_37,
++        &["lb", "lbs", "pound", "pounds"],
++    ),
++    unit(Kind::Mass, "st", 6.350_293_18, &["st", "stone", "stones"]),
++    unit(
++        Kind::Volume,
++        "ml",
++        0.001,
++        &[
++            "ml",
++            "milliliter",
++            "milliliters",
++            "millilitre",
++            "millilitres",
++        ],
++    ),
++    unit(
++        Kind::Volume,
++        "l",
++        1.0,
++        &["l", "liter", "liters", "litre", "litres"],
++    ),
++    unit(
++        Kind::Volume,
++        "tsp",
++        0.004_928_921_593_75,
++        &["tsp", "teaspoon", "teaspoons"],
++    ),
++    unit(
++        Kind::Volume,
++        "tbsp",
++        0.014_786_764_781_25,
++        &["tbsp", "tablespoon", "tablespoons"],
++    ),
++    unit(
++        Kind::Volume,
++        "fl oz",
++        0.029_573_529_562_5,
++        &["fl oz", "floz", "fluid ounce", "fluid ounces"],
++    ),
++    unit(Kind::Volume, "cup", 0.236_588_236_5, &["cup", "cups"]),
++    unit(Kind::Volume, "pt", 0.473_176_473, &["pt", "pint", "pints"]),
++    unit(
++        Kind::Volume,
++        "qt",
++        0.946_352_946,
++        &["qt", "quart", "quarts"],
++    ),
++    unit(
++        Kind::Volume,
++        "gal",
++        3.785_411_784,
++        &["gal", "gallon", "gallons"],
++    ),
++    unit(Kind::Data, "B", 1.0, &["b", "byte", "bytes"]),
++    unit(Kind::Data, "KB", 1e3, &["kb", "kilobyte", "kilobytes"]),
++    unit(Kind::Data, "MB", 1e6, &["mb", "megabyte", "megabytes"]),
++    unit(Kind::Data, "GB", 1e9, &["gb", "gigabyte", "gigabytes"]),
++    unit(Kind::Data, "TB", 1e12, &["tb", "terabyte", "terabytes"]),
++    unit(Kind::Data, "KiB", 1024.0, &["kib", "kibibyte", "kibibytes"]),
++    unit(
++        Kind::Data,
++        "MiB",
++        1_048_576.0,
++        &["mib", "mebibyte", "mebibytes"],
++    ),
++    unit(
++        Kind::Data,
++        "GiB",
++        1_073_741_824.0,
++        &["gib", "gibibyte", "gibibytes"],
++    ),
++    unit(
++        Kind::Data,
++        "TiB",
++        1_099_511_627_776.0,
++        &["tib", "tebibyte", "tebibytes"],
++    ),
++    unit(
++        Kind::Time,
++        "ms",
++        0.001,
++        &["ms", "millisecond", "milliseconds"],
++    ),
++    unit(
++        Kind::Time,
++        "s",
++        1.0,
++        &["s", "sec", "secs", "second", "seconds"],
++    ),
++    unit(
++        Kind::Time,
++        "min",
++        60.0,
++        &["min", "mins", "minute", "minutes"],
++    ),
++    unit(
++        Kind::Time,
++        "h",
++        3600.0,
++        &["h", "hr", "hrs", "hour", "hours"],
++    ),
++    unit(Kind::Time, "days", 86_400.0, &["d", "day", "days"]),
++    unit(Kind::Time, "weeks", 604_800.0, &["wk", "week", "weeks"]),
++    unit(
++        Kind::Time,
++        "years",
++        31_557_600.0,
++        &["yr", "yrs", "year", "years"],
++    ),
++    unit(
++        Kind::Speed,
++        "m/s",
++        1.0,
++        &["m/s", "mps", "meters per second", "metres per second"],
++    ),
++    unit(
++        Kind::Speed,
++        "km/h",
++        1.0 / 3.6,
++        &[
++            "km/h",
++            "kmh",
++            "kph",
++            "kilometers per hour",
++            "kilometres per hour",
++        ],
++    ),
++    unit(Kind::Speed, "mph", 0.447_04, &["mph", "miles per hour"]),
++    unit(Kind::Speed, "kn", 0.514_444, &["kn", "knot", "knots"]),
++    Unit {
++        kind: Kind::Temperature,
++        symbol: "°C",
++        factor: 1.0,
++        offset: 273.15,
++        names: &["c", "°c", "celsius", "centigrade"],
++    },
++    Unit {
++        kind: Kind::Temperature,
++        symbol: "°F",
++        factor: 5.0 / 9.0,
++        offset: 255.372_222_222_222_2,
++        names: &["f", "°f", "fahrenheit"],
++    },
++    Unit {
++        kind: Kind::Temperature,
++        symbol: "K",
++        factor: 1.0,
++        offset: 0.0,
++        names: &["k", "kelvin", "kelvins"],
++    },
++];
++
++pub fn find(name: &str) -> Option<&'static Unit> {
++    let wanted = name.trim().to_lowercase();
++    UNITS
++        .iter()
++        .find(|unit| unit.names.contains(&wanted.as_str()))
++}
+diff --git a/src/files/mod.rs b/src/files/mod.rs
+new file mode 100644
+index 0000000..b4c3178
+--- /dev/null
++++ b/src/files/mod.rs
+@@ -0,0 +1,72 @@
++//! Finds files in the home folder through the index that `crownos-file-indexd` keeps. A search
++//! runs off the UI thread; each new query makes the searches before it stale, and a stale one
++//! does not run.
++
++use std::sync::{
++    Mutex,
++    atomic::{AtomicU64, Ordering},
++};
++
++use std::time::Duration;
++
++pub use file_index::{FileHit, protocol::RelatedFile};
++use file_index::{Index, default_database_path, protocol::protocol};
++
++/// A shorter query matches too much to help.
++const MIN_QUERY_CHARS: usize = 2;
++/// A search by meaning needs a phrase: one word is better found by its letters.
++const MIN_MEANING_WORDS: usize = 2;
++const MIN_MEANING_CHARS: usize = 6;
++/// How long to wait for crownos-file-indexd to answer a search by meaning.
++const MEANING_TIMEOUT: Duration = Duration::from_secs(2);
++
++static INDEX: Mutex<Option<Index>> = Mutex::new(None);
++static LATEST_SEARCH: AtomicU64 = AtomicU64::new(0);
++
++/// Whether `query` is long enough to look for files.
++pub fn worth_searching(query: &str) -> bool {
++    query.trim().chars().count() >= MIN_QUERY_CHARS
++}
++
++/// Marks a new query; the searches started before it become stale.
++pub fn begin() -> u64 {
++    LATEST_SEARCH.fetch_add(1, Ordering::Relaxed) + 1
++}
++
++/// The files that best match `query`, at most `limit`, or `None` when a newer query came
++/// first. Empty when the index is not there yet.
++pub fn search(query: &str, limit: usize, search: u64) -> Option<Vec<FileHit>> {
++    let mut index = INDEX.lock().ok()?;
++    if LATEST_SEARCH.load(Ordering::Relaxed) != search {
++        return None;
++    }
++    if index.is_none() {
++        *index = default_database_path()
++            .ok()
++            .and_then(|path| Index::open_read_only(&path).ok());
++    }
++    let Some(open) = index.as_ref() else {
++        return Some(Vec::new());
++    };
++    Some(open.search(query, limit).unwrap_or_else(|error| {
++        log::warn!("file search failed: {error}");
++        Vec::new()
++    }))
++}
++
++/// Whether `query` is a phrase worth searching by meaning.
++pub fn worth_searching_by_meaning(query: &str) -> bool {
++    query.split_whitespace().count() >= MIN_MEANING_WORDS
++        && query.trim().chars().count() >= MIN_MEANING_CHARS
++}
++
++/// The files nearest `query` in meaning, from crownos-file-indexd, or `None` when a newer query
++/// came first or the daemon does not answer.
++pub fn related(query: &str, limit: u32, search: u64) -> Option<Vec<RelatedFile>> {
++    if LATEST_SEARCH.load(Ordering::Relaxed) != search {
++        return None;
++    }
++    let mut client = protocol::Client::connect().ok()?;
++    let pending = client.related(query.to_owned(), limit).ok()?;
++    client.wait(pending, Some(MEANING_TIMEOUT)).ok()
++}
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 497cb15..0486ec2 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -33,6 +33,21 @@ impl Shown {
+     }
+ }
+ 
++/// Set when the launcher is asked for the clipboard history; the window that shows takes it.
++#[derive(Clone, Default)]
++pub struct ClipboardAsked(Arc<AtomicBool>);
++
++impl ClipboardAsked {
++    fn ask(&self) {
++        self.0.store(true, Ordering::Relaxed);
++    }
++
++    /// Whether the clipboard history was asked for since the last call.
++    pub fn take(&self) -> bool {
++        self.0.swap(false, Ordering::Relaxed)
++    }
++}
++
+ /// The output the launcher is asked to show on, or `None` while it is asked to hide. Each
+ /// launcher window follows the requests made after it was built.
+ #[derive(Clone)]
+@@ -88,6 +103,7 @@ pub struct Remote {
+     pub requests: VisibilityRequests,
+     pub shown: Shown,
+     pub host: HostOutput,
++    pub clipboard: ClipboardAsked,
+ }
+ 
+ /// What another invocation asks of the running launcher.
+@@ -96,6 +112,7 @@ pub enum Request {
+     Show,
+     Hide,
+     Toggle,
++    Clipboard,
+ }
+ 
+ pub fn is_running() -> bool {
+@@ -111,6 +128,7 @@ pub fn forward(request: Request) -> bool {
+         Request::Show => client.show(),
+         Request::Hide => client.hide(),
+         Request::Toggle => client.toggle(),
++        Request::Clipboard => client.clipboard(),
+     };
+     pending
+         .and_then(|pending| client.wait(pending, Some(FORWARD_TIMEOUT)))
+@@ -124,10 +142,12 @@ pub fn serve() -> Result<Remote> {
+     let requests = VisibilityRequests::default();
+     let shown = Shown::default();
+     let host = HostOutput::default();
++    let clipboard = ClipboardAsked::default();
+     let mut handler = Handler {
+         shown: shown.clone(),
+         requests: requests.clone(),
+         host: host.clone(),
++        clipboard: clipboard.clone(),
+     };
+     std::thread::Builder::new()
+         .name("crownlauncher-ipc".into())
+@@ -144,6 +164,7 @@ pub fn serve() -> Result<Remote> {
+         requests,
+         shown,
+         host,
++        clipboard,
+     })
+ }
+ 
+@@ -151,6 +172,7 @@ struct Handler {
+     shown: Shown,
+     requests: VisibilityRequests,
+     host: HostOutput,
++    clipboard: ClipboardAsked,
+ }
+ 
+ impl Handler {
+@@ -186,4 +208,17 @@ impl protocol::Handler for Handler {
+         let shown = !self.shown.get();
+         self.request(shown)
+     }
++
++    /// Asks the window to show the history. A shown window hears the request again, and
++    /// decides itself: it hides when it shows the history already.
++    fn clipboard(&mut self) -> Result<bool, RemoteError> {
++        self.clipboard.ask();
++        match self.requests.asked_output().filter(|_| self.shown.get()) {
++            Some(output) => {
++                self.requests.show_on(output);
++                Ok(true)
++            }
++            None => self.request(true),
++        }
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 5fef384..b795c24 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,12 +1,18 @@
+ //! A Raycast-style launcher for CrownOS. One resident process keeps its window ready;
+ //! `crownlauncher` run again only asks it to show or hide, so it opens at once.
+ 
++pub mod actions;
++pub mod calculator;
++pub mod clipboard;
+ pub mod catalog;
++pub mod convert;
++pub mod files;
+ pub mod icon;
+ pub mod ipc;
+ pub mod plugins;
+ pub mod protocol;
+ pub mod search;
++pub mod settings_pages;
+ mod surfaces;
+ pub mod ui;
+ mod util;
+diff --git a/src/main.rs b/src/main.rs
+index e093f9b..d63c749 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -2,10 +2,11 @@ use anyhow::{Result, bail};
+ use crownlauncher::ipc::{self, Request};
+ 
+ const USAGE: &str = "\
+-crownlauncher [toggle | show | hide]
++crownlauncher [toggle | show | hide | clipboard]
+ 
+ Without a command, starts the launcher hidden, for the session's autostart.
+-The commands show or hide the running launcher, starting it first when it is not running.";
++The commands show or hide the running launcher, starting it first when it is not running.
++`clipboard` shows the clipboard history, and hides it when it shows already.";
+ 
+ fn main() -> Result<()> {
+     env_logger::Builder::from_env(
+@@ -17,6 +18,7 @@ fn main() -> Result<()> {
+         Some("toggle") => Some(Request::Toggle),
+         Some("show") => Some(Request::Show),
+         Some("hide") => Some(Request::Hide),
++        Some("clipboard") => Some(Request::Clipboard),
+         Some("--help" | "-h") => {
+             println!("{USAGE}");
+             return Ok(());
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 47a462e..c184322 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -4,5 +4,7 @@ crownos_ipc::protocol! {
+         fn show() -> bool;
+         fn hide() -> bool;
+         fn toggle() -> bool;
++        /// Shows the clipboard history; hides the launcher when it shows it already.
++        fn clipboard() -> bool;
+     }
+ }
+diff --git a/src/search/mod.rs b/src/search/mod.rs
+index 3eecf95..dc890d7 100644
+--- a/src/search/mod.rs
++++ b/src/search/mod.rs
+@@ -1,5 +1,5 @@
+ mod results;
+ mod score;
+ 
+-pub use results::{Hit, Results, Row, RowIcon, Section, Selection};
++pub use results::{Hit, LocalFinds, Results, Row, RowIcon, Section, Selection};
+ pub use score::{Query, SearchKey};
+diff --git a/src/search/results.rs b/src/search/results.rs
+index 06cffda..11a7fe5 100644
+--- a/src/search/results.rs
++++ b/src/search/results.rs
+@@ -1,14 +1,71 @@
++use std::path::PathBuf;
++
+ use crownplugin_proto::{HitKey, SearchResults};
+ 
+-use crate::catalog::{AppEntry, DesktopId};
++use crate::{
++    actions::{Action, Perform},
++    catalog::{AppEntry, DesktopId},
++    clipboard::{self, EntrySummary},
++    files::{FileHit, RelatedFile},
++    settings_pages::SettingsPage,
++};
+ 
++const ACTIONS_SECTION: &str = "Actions";
++const TOP_HIT_SECTION: &str = "Top Hit";
++const CALCULATOR_SECTION: &str = "Calculator";
++const CONVERSION_SECTION: &str = "Conversion";
+ const APPS_SECTION: &str = "Applications";
++const SETTINGS_SECTION: &str = "Settings";
++const FILES_SECTION: &str = "Files";
++const CLIPBOARD_SECTION: &str = "Clipboard";
++const RELATED_SECTION: &str = "Related Files";
++const RELATED_SOURCE: &str = "related";
++const CLIPBOARD_SOURCE: &str = "clipboard";
++const WEB_SECTION: &str = "Search the Web";
++const ACTIONS_SOURCE: &str = "actions";
++const TOP_HIT_SOURCE: &str = "top-hit";
++const CALCULATOR_SOURCE: &str = "calculator";
++const CONVERSION_SOURCE: &str = "conversion";
++const SETTINGS_SOURCE: &str = "settings";
++const FILES_SOURCE: &str = "files";
++const WEB_SOURCE: &str = "web";
+ 
+ /// What picking a row does.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Hit {
+     App(DesktopId),
+     Plugin(HitKey),
++    /// Copies the answer.
++    Calculation(String),
++    /// Opens the file or folder.
++    File(PathBuf),
++    /// Opens the Settings page with this slug.
++    Settings(&'static str),
++    /// Searches the web for the query in the default browser.
++    Web(String),
++    /// Runs a quick action's command; `verb` names it on the footer.
++    Action {
++        command: Vec<String>,
++        verb: &'static str,
++    },
++    /// Makes clipboard history entry `id` the clipboard again.
++    Clipboard(u64),
++    /// Opens the timer dial under `heading`, for a timer with `label`.
++    PickTimer {
++        heading: String,
++        label: Option<String>,
++    },
++}
++
++/// What the launcher itself finds for one query, before the plugins answer.
++#[derive(Debug, Default)]
++pub struct LocalFinds<'found> {
++    pub actions: Vec<Action>,
++    pub calculation: Option<String>,
++    pub conversion: Option<String>,
++    pub apps: &'found [&'found AppEntry],
++    pub settings: &'found [SettingsPage],
++    pub clipboard: &'found [&'found EntrySummary],
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -44,22 +101,97 @@ pub struct Results {
+ }
+ 
+ impl Results {
+-    pub fn new(query: &str, apps: &[&AppEntry]) -> Self {
+-        let rows: Vec<Row> = apps
+-            .iter()
+-            .map(|app| Row {
+-                hit: Hit::App(app.id.clone()),
+-                title: app.name.clone(),
+-                subtitle: app.comment.clone().unwrap_or_default(),
+-                icon: RowIcon::App(app.id.clone()),
++    /// Like Spotlight: the quick actions, an answer (calculation or conversion) or the best
++    /// match as the Top Hit, then the apps and the Settings pages, and a web search last. The
++    /// files come later, through `add_files`.
++    pub fn new(query: &str, finds: LocalFinds<'_>) -> Self {
++        let answer_section = |source: &str, name: &str, answer: Option<String>, icon: &str| {
++            answer.map(|answer| Section {
++                source: source.to_owned(),
++                name: name.to_owned(),
++                rows: vec![Row {
++                    hit: Hit::Calculation(answer.clone()),
++                    title: format!("= {answer}"),
++                    subtitle: query.trim().to_owned(),
++                    icon: RowIcon::Symbol(icon.to_owned()),
++                }],
+             })
+-            .collect();
++        };
++        let calculator = answer_section(
++            CALCULATOR_SOURCE,
++            CALCULATOR_SECTION,
++            finds.calculation,
++            "calculator",
++        );
++        let conversion = answer_section(
++            CONVERSION_SOURCE,
++            CONVERSION_SECTION,
++            finds.conversion,
++            "arrow-left-right",
++        );
++        let section = |source: &str, name: &str, rows: Vec<Row>| {
++            (!rows.is_empty()).then(|| Section {
++                source: source.to_owned(),
++                name: name.to_owned(),
++                rows,
++            })
++        };
++        let actions = section(
++            ACTIONS_SOURCE,
++            ACTIONS_SECTION,
++            finds.actions.into_iter().map(action_row).collect(),
++        );
++        let mut app_rows: Vec<Row> = finds.apps.iter().map(|app| app_row(app)).collect();
++        let mut settings_rows: Vec<Row> = finds.settings.iter().map(settings_row).collect();
++        let top_hit = (actions.is_none() && calculator.is_none() && conversion.is_none())
++            .then(|| top_hit(query, &mut app_rows, &mut settings_rows))
++            .flatten()
++            .map(|row| Section {
++                source: TOP_HIT_SOURCE.to_owned(),
++                name: TOP_HIT_SECTION.to_owned(),
++                rows: vec![row],
++            });
++        let web = (!query.trim().is_empty()).then(|| Section {
++            source: WEB_SOURCE.to_owned(),
++            name: WEB_SECTION.to_owned(),
++            rows: vec![Row {
++                hit: Hit::Web(query.trim().to_owned()),
++                title: format!("Search the web for “{}”", query.trim()),
++                subtitle: String::new(),
++                icon: RowIcon::Symbol("globe".to_owned()),
++            }],
++        });
++        Self {
++            query: query.to_owned(),
++            sections: [
++                actions,
++                calculator,
++                conversion,
++                top_hit,
++                section("", APPS_SECTION, app_rows),
++                section(SETTINGS_SOURCE, SETTINGS_SECTION, settings_rows),
++                section(
++                    CLIPBOARD_SOURCE,
++                    CLIPBOARD_SECTION,
++                    finds.clipboard.iter().map(|entry| clipboard_row(entry)).collect(),
++                ),
++                web,
++            ]
++            .into_iter()
++            .flatten()
++            .collect(),
++        }
++    }
++
++    /// The clipboard history alone, for Super+C: the copies that match `query`, newest first.
++    pub fn clipboard_history(query: &str, entries: &[&EntrySummary]) -> Self {
++        let rows: Vec<Row> = entries.iter().map(|entry| clipboard_row(entry)).collect();
+         Self {
+             query: query.to_owned(),
+             sections: (!rows.is_empty())
+                 .then(|| Section {
+-                    source: String::new(),
+-                    name: APPS_SECTION.to_owned(),
++                    source: CLIPBOARD_SOURCE.to_owned(),
++                    name: CLIPBOARD_SECTION.to_owned(),
+                     rows,
+                 })
+                 .into_iter()
+@@ -67,6 +199,105 @@ impl Results {
+         }
+     }
+ 
++    /// Keeps showing the files found for the query before, until the search for this one
++    /// answers: the list does not lose its Files section and jump back on every key.
++    pub fn keep_files_from(&mut self, previous: &Results) {
++        for source in [FILES_SOURCE, RELATED_SOURCE] {
++            if let Some(kept) = previous
++                .sections
++                .iter()
++                .find(|section| section.source == source)
++            {
++                self.place_files(kept.clone());
++            }
++        }
++    }
++
++    /// Puts the files near this query in meaning after the files found by their words, less
++    /// any that the words found already; returns whether anything changed.
++    pub fn add_related(&mut self, query: &str, related: &[RelatedFile]) -> bool {
++        if query != self.query {
++            return false;
++        }
++        let listed: Vec<Hit> = self
++            .sections
++            .iter()
++            .filter(|section| section.source == FILES_SOURCE)
++            .flat_map(|section| section.rows.iter().map(|row| row.hit.clone()))
++            .collect();
++        let rows: Vec<Row> = related
++            .iter()
++            .map(related_row)
++            .filter(|row| !listed.contains(&row.hit))
++            .collect();
++        let existing = self
++            .sections
++            .iter()
++            .position(|section| section.source == RELATED_SOURCE);
++        match existing {
++            Some(at) if rows.is_empty() => {
++                self.sections.remove(at);
++                true
++            }
++            Some(at) if self.sections[at].rows == rows => false,
++            Some(at) => {
++                self.sections[at].rows = rows;
++                true
++            }
++            None if rows.is_empty() => false,
++            None => {
++                self.place_files(Section {
++                    source: RELATED_SOURCE.to_owned(),
++                    name: RELATED_SECTION.to_owned(),
++                    rows,
++                });
++                true
++            }
++        }
++    }
++
++    /// Puts the files found for this query before the plugin answers and the web search, in
++    /// place of the ones kept from before; returns whether anything changed.
++    pub fn add_files(&mut self, query: &str, files: &[FileHit]) -> bool {
++        if query != self.query {
++            return false;
++        }
++        let existing = self
++            .sections
++            .iter()
++            .position(|section| section.source == FILES_SOURCE);
++        let rows: Vec<Row> = files.iter().map(file_row).collect();
++        match existing {
++            Some(at) if rows.is_empty() => {
++                self.sections.remove(at);
++                true
++            }
++            Some(at) if self.sections[at].rows == rows => false,
++            Some(at) => {
++                self.sections[at].rows = rows;
++                true
++            }
++            None if rows.is_empty() => false,
++            None => {
++                self.place_files(Section {
++                    source: FILES_SOURCE.to_owned(),
++                    name: FILES_SECTION.to_owned(),
++                    rows,
++                });
++                true
++            }
++        }
++    }
++
++    fn place_files(&mut self, files: Section) {
++        let before = self
++            .sections
++            .iter()
++            .position(|section| section.source == WEB_SOURCE || section.source.contains('/'))
++            .unwrap_or(self.sections.len());
++        self.sections.insert(before, files);
++    }
++
+     /// Takes a provider's answer if it is for this query; returns whether anything changed.
+     pub fn answer(&mut self, answer: SearchResults) -> bool {
+         if answer.query != self.query {
+@@ -98,11 +329,21 @@ impl Results {
+             (Some(index), false) if self.sections[index].rows == rows => return false,
+             (Some(index), false) => self.sections[index].rows = rows,
+             (None, true) => return false,
+-            (None, false) => self.sections.push(Section {
+-                source,
+-                name: answer.name,
+-                rows,
+-            }),
++            (None, false) => {
++                let before_web = self
++                    .sections
++                    .iter()
++                    .position(|section| section.source == WEB_SOURCE)
++                    .unwrap_or(self.sections.len());
++                self.sections.insert(
++                    before_web,
++                    Section {
++                        source,
++                        name: answer.name,
++                        rows,
++                    },
++                );
++            }
+         }
+         true
+     }
+@@ -161,6 +402,59 @@ mod tests {
+ 
+     use super::*;
+ 
++    fn file(path: &str) -> FileHit {
++        FileHit {
++            path: PathBuf::from(path),
++            is_dir: false,
++            snippet: None,
++        }
++    }
++
++    fn file_titles(results: &Results) -> Vec<String> {
++        results
++            .sections
++            .iter()
++            .filter(|section| section.source == FILES_SOURCE)
++            .flat_map(|section| section.rows.iter().map(|row| row.title.clone()))
++            .collect()
++    }
++
++    #[test]
++    fn related_files_leave_out_the_ones_words_found() {
++        let mut results = Results::new("dentist bill", LocalFinds::default());
++        results.add_files("dentist bill", &[file("/home/a/bill.txt")]);
++        let related = |path: &str| RelatedFile {
++            path: path.to_owned(),
++            passage: "Invoice from the dental clinic".to_owned(),
++            score: 0.8,
++        };
++        assert!(results.add_related(
++            "dentist bill",
++            &[related("/home/a/bill.txt"), related("/home/a/scan-0042.md")]
++        ));
++        let related_titles: Vec<String> = results
++            .sections
++            .iter()
++            .filter(|section| section.source == RELATED_SOURCE)
++            .flat_map(|section| section.rows.iter().map(|row| row.title.clone()))
++            .collect();
++        assert_eq!(related_titles, ["scan-0042.md"]);
++    }
++
++    #[test]
++    fn files_stay_until_the_new_search_answers() {
++        let mut before = Results::new("the", LocalFinds::default());
++        assert!(before.add_files("the", &[file("/home/a/theme.txt")]));
++        let mut typed = Results::new("the ", LocalFinds::default());
++        typed.keep_files_from(&before);
++        assert_eq!(file_titles(&typed), ["theme.txt"]);
++        assert!(typed.add_files("the ", &[file("/home/a/the end.md")]));
++        assert_eq!(file_titles(&typed), ["the end.md"]);
++        assert!(typed.add_files("the ", &[]));
++        assert!(file_titles(&typed).is_empty());
++        assert!(!before.add_files("other query", &[file("/x")]));
++    }
++
+     fn answer(query: &str, provider: &str, titles: &[&str]) -> SearchResults {
+         SearchResults {
+             plugin: "dev.test".into(),
+@@ -181,21 +475,27 @@ mod tests {
+ 
+     #[test]
+     fn answers_to_another_query_are_ignored_and_repeats_change_nothing() {
+-        let mut results = Results::new("2+2", &[]);
++        let mut results = Results::new("2+2", LocalFinds::default());
+         assert!(!results.answer(answer("2+", "calc", &["2"])));
+         assert!(results.answer(answer("2+2", "calc", &["4"])));
+         assert!(!results.answer(answer("2+2", "calc", &["4"])));
+-        assert_eq!(results.sections.len(), 1);
++        assert_eq!(results.sections.len(), 2);
++        assert_eq!(
++            results.sections.last().map(|section| section.source.as_str()),
++            Some(WEB_SOURCE),
++            "the web search stays last"
++        );
+         assert!(results.answer(answer("2+2", "calc", &[])));
+-        assert!(
+-            results.sections.is_empty(),
++        assert_eq!(
++            results.sections.len(),
++            1,
+             "an empty answer withdraws the section"
+         );
+     }
+ 
+     #[test]
+     fn fitting_keeps_whole_headers_and_as_many_rows_as_there_is_room_for() {
+-        let mut results = Results::new("x", &[]);
++        let mut results = Results::new("x", LocalFinds::default());
+         results.answer(answer("x", "a", &["1", "2", "3", "4"]));
+         results.answer(answer("x", "b", &["5", "6"]));
+         let counts = |budget| -> Vec<usize> {
+@@ -210,7 +510,7 @@ mod tests {
+             [2, 1],
+             "both sources show before either grows"
+         );
+-        assert_eq!(counts(200.0), [4, 2]);
++        assert_eq!(counts(200.0), [4, 2, 1]);
+         assert_eq!(counts(50.0), [1]);
+         assert!(counts(30.0).is_empty());
+     }
+@@ -222,3 +522,120 @@ mod tests {
+         assert_eq!(Selection(2).step(1, 0), Selection(0));
+     }
+ }
++
++fn app_row(app: &AppEntry) -> Row {
++    Row {
++        hit: Hit::App(app.id.clone()),
++        title: app.name.clone(),
++        subtitle: app.comment.clone().unwrap_or_default(),
++        icon: RowIcon::App(app.id.clone()),
++    }
++}
++
++fn clipboard_row(entry: &EntrySummary) -> Row {
++    Row {
++        hit: Hit::Clipboard(entry.id),
++        title: clipboard::title(entry),
++        subtitle: clipboard::detail(entry),
++        icon: RowIcon::Symbol("clipboard".to_owned()),
++    }
++}
++
++fn action_row(action: Action) -> Row {
++    Row {
++        hit: match action.perform {
++            Perform::Command(command) => Hit::Action {
++                command,
++                verb: action.verb,
++            },
++            Perform::PickTimer { heading, label } => Hit::PickTimer { heading, label },
++        },
++        title: action.title,
++        subtitle: action.subtitle,
++        icon: RowIcon::Symbol(action.icon.to_owned()),
++    }
++}
++
++fn settings_row(page: &SettingsPage) -> Row {
++    Row {
++        hit: Hit::Settings(page.slug),
++        title: page.title.to_owned(),
++        subtitle: "Settings".to_owned(),
++        icon: RowIcon::Symbol("settings".to_owned()),
++    }
++}
++
++/// The one row that best answers the query, taken out of its section: an app whose name starts
++/// with the query, else a Settings page whose title does, else the first app.
++fn top_hit(
++    query: &str,
++    apps: &mut Vec<Row>,
++    settings: &mut Vec<Row>,
++) -> Option<Row> {
++    let query = query.trim().to_lowercase();
++    if query.is_empty() {
++        return None;
++    }
++    let starts = |row: &Row| row.title.to_lowercase().starts_with(&query);
++    for rows in [&mut *apps, &mut *settings] {
++        if let Some(at) = rows.iter().position(starts) {
++            return Some(rows.remove(at));
++        }
++    }
++    (!apps.is_empty()).then(|| apps.remove(0))
++}
++
++/// A file row: the name, then the matching text or the folder it is in, with `~` for home.
++fn related_row(file: &RelatedFile) -> Row {
++    let path = PathBuf::from(&file.path);
++    let title = path
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_default();
++    Row {
++        hit: Hit::File(path),
++        title,
++        subtitle: format!("“{}”", file.passage),
++        icon: RowIcon::Symbol("sparkles".to_owned()),
++    }
++}
++
++fn file_row(file: &FileHit) -> Row {
++    let title = file
++        .path
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .unwrap_or_default();
++    let folder = file
++        .path
++        .parent()
++        .map(|parent| home_relative(&parent.to_string_lossy()))
++        .unwrap_or_default();
++    Row {
++        hit: Hit::File(file.path.clone()),
++        title,
++        subtitle: file
++            .snippet
++            .as_ref()
++            .map_or(folder, |snippet| format!("“{snippet}”")),
++        icon: RowIcon::Symbol(
++            if file.is_dir {
++                "folder"
++            } else if file.snippet.is_some() {
++                "file-text"
++            } else {
++                "file"
++            }
++            .to_owned(),
++        ),
++    }
++}
++
++fn home_relative(path: &str) -> String {
++    match std::env::var("HOME") {
++        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
++            format!("~{}", &path[home.len()..])
++        }
++        _ => path.to_owned(),
++    }
++}
+diff --git a/src/settings_pages.rs b/src/settings_pages.rs
+new file mode 100644
+index 0000000..e7809d4
+--- /dev/null
++++ b/src/settings_pages.rs
+@@ -0,0 +1,236 @@
++//! The pages of CrownOS Settings, so that typing `wifi` or `dark mode` opens the right one,
++//! like Spotlight finds System Settings panes. `crownsettings <slug>` opens a page.
++
++pub const SETTINGS_BINARY: &str = "crownsettings";
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SettingsPage {
++    pub title: &'static str,
++    pub slug: &'static str,
++    pub words: &'static [&'static str],
++}
++
++const fn page(
++    title: &'static str,
++    slug: &'static str,
++    words: &'static [&'static str],
++) -> SettingsPage {
++    SettingsPage { title, slug, words }
++}
++
++pub const PAGES: &[SettingsPage] = &[
++    page(
++        "Wi-Fi",
++        "network",
++        &[
++            "wifi", "wireless", "internet", "network", "hotspot", "ethernet",
++        ],
++    ),
++    page(
++        "Bluetooth",
++        "bluetooth",
++        &["headphones", "airpods", "pair", "devices"],
++    ),
++    page(
++        "Cross-device",
++        "cross-device",
++        &["phone", "android", "iphone", "continuity", "handoff"],
++    ),
++    page(
++        "Accounts",
++        "accounts",
++        &["spotify", "google", "calendar", "music", "sign in", "oauth"],
++    ),
++    page(
++        "Appearance",
++        "appearance",
++        &[
++            "dark mode",
++            "light mode",
++            "theme",
++            "accent",
++            "colors",
++            "wallpaper",
++        ],
++    ),
++    page(
++        "Lock Screen",
++        "lock-screen",
++        &["clock", "wallpaper", "password", "screensaver"],
++    ),
++    page("Plugins & Themes", "plugins", &["extensions", "themes"]),
++    page(
++        "Display",
++        "display",
++        &[
++            "brightness",
++            "resolution",
++            "night light",
++            "scale",
++            "monitor",
++            "refresh rate",
++        ],
++    ),
++    page(
++        "Sound",
++        "sound",
++        &[
++            "volume",
++            "speakers",
++            "audio",
++            "output",
++            "input",
++            "microphone",
++        ],
++    ),
++    page(
++        "Voice",
++        "voice",
++        &["noise", "microphone", "enhance", "dictation"],
++    ),
++    page(
++        "Input",
++        "input",
++        &[
++            "trackpad",
++            "mouse",
++            "dictation",
++        ],
++    ),
++    page(
++        "Keyboard",
++        "keyboard",
++        &[
++            "command", "cmd", "control", "ctrl", "super", "remap", "swap", "caps lock",
++            "modifier",
++        ],
++    ),
++    page(
++        "Screen Context",
++        "screen-context",
++        &["ai", "context", "privacy"],
++    ),
++    page(
++        "App Access",
++        "app-access",
++        &["permissions", "privacy", "agents"],
++    ),
++    page(
++        "Keybinds",
++        "keybinds",
++        &["shortcuts", "hotkeys", "keyboard shortcuts"],
++    ),
++    page(
++        "Date & Time",
++        "date-time",
++        &["time zone", "timezone", "clock", "24-hour", "12-hour", "ntp", "time server"],
++    ),
++    page(
++        "Notifications",
++        "notifications",
++        &["do not disturb", "alerts", "focus"],
++    ),
++    page(
++        "Screenshot & Recording",
++        "screenshot",
++        &["screen recording", "capture"],
++    ),
++    page(
++        "Windows Apps",
++        "windows-apps",
++        &["wine", "exe", "msi", "compatibility"],
++    ),
++    page(
++        "Web Browser",
++        "browser",
++        &["default browser", "chrome", "firefox"],
++    ),
++    page(
++        "Default Apps",
++        "default-apps",
++        &["text editor", "editor", "open with", "neovim", "viewer", "pdf", "file types"],
++    ),
++    page(
++        "Developer Tools",
++        "developer-tools",
++        &["developer", "terminal", "editor"],
++    ),
++    page(
++        "Performance",
++        "performance",
++        &["memory", "ram", "zram", "swap", "compressed"],
++    ),
++    page(
++        "Battery & Power",
++        "battery",
++        &["battery", "power", "sleep", "charging", "energy"],
++    ),
++    page(
++        "System Updates",
++        "updates",
++        &["update", "upgrade", "software update"],
++    ),
++];
++
++/// The pages that match `query`: its words each start a word of the title or a keyword, the
++/// title ranked first.
++pub fn search(query: &str) -> Vec<SettingsPage> {
++    let query = query.trim().to_lowercase();
++    if query.len() < 2 {
++        return Vec::new();
++    }
++    let mut found: Vec<(u8, SettingsPage)> = PAGES
++        .iter()
++        .filter_map(|page| rank(page, &query).map(|rank| (rank, *page)))
++        .collect();
++    found.sort_by_key(|(rank, _)| *rank);
++    found.into_iter().map(|(_, page)| page).collect()
++}
++
++fn rank(page: &SettingsPage, query: &str) -> Option<u8> {
++    let title = page.title.to_lowercase();
++    if title.starts_with(query) {
++        return Some(0);
++    }
++    if starts_a_word(&title, query) {
++        return Some(1);
++    }
++    page.words
++        .iter()
++        .any(|word| word.starts_with(query) || starts_a_word(word, query))
++        .then_some(2)
++}
++
++fn starts_a_word(text: &str, query: &str) -> bool {
++    text.split(|character: char| !character.is_alphanumeric())
++        .any(|word| word.starts_with(query))
++        || text
++            .replace(['-', ' '], "")
++            .starts_with(&query.replace(['-', ' '], ""))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn titles_and_keywords_find_pages() {
++        assert_eq!(
++            search("wifi").first().map(|page| page.slug),
++            Some("network")
++        );
++        assert_eq!(
++            search("blue").first().map(|page| page.slug),
++            Some("bluetooth")
++        );
++        assert_eq!(
++            search("dark mode").first().map(|page| page.slug),
++            Some("appearance")
++        );
++        assert_eq!(
++            search("brightness").first().map(|page| page.slug),
++            Some("display")
++        );
++        assert!(search("zzz").is_empty());
++    }
++}
+diff --git a/src/surfaces/mod.rs b/src/surfaces/mod.rs
+index 4e277fc..923a2ec 100644
+--- a/src/surfaces/mod.rs
++++ b/src/surfaces/mod.rs
+@@ -19,7 +19,8 @@ pub use host_output::HostOutput;
+ 
+ use crate::{
+     catalog::SharedCatalog,
+-    ipc::{Remote, Shown, VisibilityRequests},
++    clipboard::ClipboardLink,
++    ipc::{ClipboardAsked, Remote, Shown, VisibilityRequests},
+     plugins::{PluginCommand, PluginLink},
+     ui::{
+         self, Links, Observers,
+@@ -40,6 +41,8 @@ pub struct LauncherSurfaces {
+     show_at_start: bool,
+     catalog: SharedCatalog,
+     plugins: PluginLink,
++    clipboard: ClipboardLink,
++    clipboard_asked: ClipboardAsked,
+ }
+ 
+ impl LauncherSurfaces {
+@@ -53,6 +56,8 @@ impl LauncherSurfaces {
+             show_at_start,
+             catalog: SharedCatalog::load().context("start loading the installed apps")?,
+             plugins: PluginLink::start().context("start the crownplugind connection")?,
++            clipboard: ClipboardLink::start().context("start the clipboard connection")?,
++            clipboard_asked: remote.clipboard,
+         })
+     }
+ 
+@@ -95,6 +100,8 @@ impl Surfaces for LauncherSurfaces {
+             requests: self.requests.subscribe(output.id),
+             catalog: self.catalog.clone(),
+             plugins: self.plugins.clone(),
++            clipboard: self.clipboard.clone(),
++            clipboard_asked: self.clipboard_asked.clone(),
+         };
+         let shown = self.shown.get() && self.requests.asked_output() == Some(output.id);
+         let catcher = surface(
+diff --git a/src/ui/activate.rs b/src/ui/activate.rs
+index b38e1d0..ccfae65 100644
+--- a/src/ui/activate.rs
++++ b/src/ui/activate.rs
+@@ -1,7 +1,14 @@
+ use crownui::prelude::Cx;
+ 
+-use super::{state::Launcher, visibility};
+-use crate::{catalog, plugins::PluginCommand, search::Hit};
++use super::{state::Launcher, timer_picker, visibility};
++use crate::{
++    catalog,
++    clipboard::ClipboardCommand,
++    plugins::PluginCommand,
++    search::Hit,
++    settings_pages::SETTINGS_BINARY,
++    util::{non_default_gpu::GpuPreference, process::spawn_detached},
++};
+ 
+ /// Starts the app `id` and gets out of the way.
+ pub fn open_app(cx: &mut Cx, launcher: Launcher, id: &str) {
+@@ -22,5 +29,114 @@ pub fn activate(cx: &mut Cx, launcher: Launcher, hit: &Hit) {
+             launcher.send(cx, PluginCommand::Activate(key.clone()));
+             visibility::set(cx, launcher, false);
+         }
++        Hit::Calculation(answer) => {
++            spawn_detached(
++                vec!["wl-copy".to_owned(), answer.clone()],
++                GpuPreference::Default,
++            );
++            visibility::set(cx, launcher, false);
++        }
++        Hit::File(path) => run(
++            cx,
++            launcher,
++            vec![OPEN.to_owned(), path.to_string_lossy().into_owned()],
++        ),
++        Hit::Settings(slug) => run(
++            cx,
++            launcher,
++            vec![SETTINGS_BINARY.to_owned(), (*slug).to_owned()],
++        ),
++        Hit::Web(query) => run(cx, launcher, vec![OPEN.to_owned(), web_search_url(query)]),
++        Hit::Action { command, .. } => run(cx, launcher, command.clone()),
++        Hit::Clipboard(id) => {
++            launcher.clipboard_commands.with(cx, |commands| {
++                if let Some(commands) = commands {
++                    let _ = commands.send(ClipboardCommand::Select(*id));
++                }
++            });
++            visibility::set(cx, launcher, false);
++        }
++        Hit::PickTimer { heading, label } => {
++            timer_picker::open(cx, launcher, heading.clone(), label.clone());
++        }
++    }
++}
++
++const OPEN: &str = "xdg-open";
++const FILE_MANAGER: &str = "crownos-files";
++const PREVIEW: &str = "crownos-preview";
++const COPY: &str = "wl-copy";
++/// Spotlight's default; the query goes at the end, percent-encoded.
++const WEB_SEARCH: &str = "https://www.google.com/search?q=";
++
++fn run(cx: &mut Cx, launcher: Launcher, argv: Vec<String>) {
++    spawn_detached(argv, GpuPreference::Default);
++    visibility::set(cx, launcher, false);
++}
++
++/// Ctrl+Enter: shows a file in its folder in Files.
++pub fn reveal(cx: &mut Cx, launcher: Launcher, hit: &Hit) {
++    if let Hit::File(path) = hit {
++        let folder = if path.is_dir() {
++            path.as_path()
++        } else {
++            path.parent().unwrap_or(path)
++        };
++        run(
++            cx,
++            launcher,
++            vec![
++                FILE_MANAGER.to_owned(),
++                folder.to_string_lossy().into_owned(),
++            ],
++        );
++    }
++}
++
++/// Ctrl+Y: previews a file in CrownOS Preview, like Quick Look.
++pub fn preview(cx: &mut Cx, launcher: Launcher, hit: &Hit) {
++    if let Hit::File(path) = hit {
++        run(
++            cx,
++            launcher,
++            vec![PREVIEW.to_owned(), path.to_string_lossy().into_owned()],
++        );
++    }
++}
++
++/// Ctrl+C: copies a file's path or an answer.
++pub fn copy(cx: &mut Cx, launcher: Launcher, hit: &Hit) {
++    let text = match hit {
++        Hit::File(path) => path.to_string_lossy().into_owned(),
++        Hit::Calculation(answer) => answer.clone(),
++        _ => return,
++    };
++    run(cx, launcher, vec![COPY.to_owned(), text]);
++}
++
++fn web_search_url(query: &str) -> String {
++    let encoded: String = query
++        .bytes()
++        .map(|byte| match byte {
++            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
++                char::from(byte).to_string()
++            }
++            b' ' => "+".to_owned(),
++            other => format!("%{other:02X}"),
++        })
++        .collect();
++    format!("{WEB_SEARCH}{encoded}")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_web_search_url_encodes_the_query() {
++        assert_eq!(
++            web_search_url("rust & c++"),
++            "https://www.google.com/search?q=rust+%26+c%2B%2B"
++        );
+     }
+ }
+diff --git a/src/ui/follow.rs b/src/ui/follow.rs
+index 97e0bad..9c23362 100644
+--- a/src/ui/follow.rs
++++ b/src/ui/follow.rs
+@@ -11,7 +11,8 @@ use tokio::sync::{
+ use super::{query, state::Launcher, visibility};
+ use crate::{
+     catalog::{Catalog, SharedCatalog},
+-    ipc::OutputRequests,
++    clipboard::{ClipboardLink, EntrySummary},
++    ipc::{ClipboardAsked, OutputRequests},
+     plugins::PluginLink,
+ };
+ 
+@@ -20,10 +21,16 @@ pub struct Links {
+     pub requests: OutputRequests,
+     pub catalog: SharedCatalog,
+     pub plugins: PluginLink,
++    pub clipboard: ClipboardLink,
++    pub clipboard_asked: ClipboardAsked,
+ }
+ 
+ pub fn start(cx: &mut Cx, launcher: Launcher, links: Links, shown: bool) {
+-    remote(cx, launcher, links.requests);
++    remote(cx, launcher, links.requests, links.clipboard_asked);
++    launcher
++        .clipboard_commands
++        .update(cx, |commands| *commands = Some(links.clipboard.commands()));
++    follow_clipboard(cx, launcher, links.clipboard.subscribe());
+     follow_catalog(cx, launcher, links.catalog.subscribe());
+     launcher
+         .shared_catalog
+@@ -37,13 +44,54 @@ pub fn start(cx: &mut Cx, launcher: Launcher, links: Links, shown: bool) {
+     }
+ }
+ 
+-fn remote(cx: &mut Cx, launcher: Launcher, requests: OutputRequests) {
++fn remote(cx: &mut Cx, launcher: Launcher, requests: OutputRequests, clipboard: ClipboardAsked) {
+     cx.spawn(requests.next(), move |cx, request| {
+         let Some((requests, shown)) = request else {
+             return;
+         };
+-        visibility::set(cx, launcher, shown);
+-        remote(cx, launcher, requests);
++        if shown && clipboard.take() {
++            show_clipboard(cx, launcher);
++        } else {
++            visibility::set(cx, launcher, shown);
++        }
++        remote(cx, launcher, requests, clipboard);
++    });
++}
++
++/// Shows the clipboard history alone, or hides the launcher when it shows it already: Super+C
++/// both opens and closes it.
++fn show_clipboard(cx: &mut Cx, launcher: Launcher) {
++    if launcher.shown.get(cx) && launcher.clipboard_view.get(cx) {
++        visibility::set(cx, launcher, false);
++        return;
++    }
++    launcher.clipboard_view.set(cx, true);
++    launcher.timer_picker.set(cx, None);
++    launcher.query.set(cx, String::new());
++    query::list_apps(cx, launcher);
++    visibility::set(cx, launcher, true);
++}
++
++/// Takes each change of the clipboard history; a shown list follows it.
++fn follow_clipboard(
++    cx: &mut Cx,
++    launcher: Launcher,
++    mut history: watch::Receiver<Vec<EntrySummary>>,
++) {
++    let next = async move {
++        let open = history.changed().await.is_ok();
++        let entries = open.then(|| history.borrow_and_update().clone());
++        (history, entries)
++    };
++    cx.spawn(next, move |cx, (history, entries)| {
++        let Some(entries) = entries else {
++            return;
++        };
++        launcher.clipboard.set(cx, entries);
++        if launcher.shown.get(cx) {
++            query::list_apps(cx, launcher);
++        }
++        follow_clipboard(cx, launcher, history);
+     });
+ }
+ 
+diff --git a/src/ui/footer.rs b/src/ui/footer.rs
+index a51d504..e200269 100644
+--- a/src/ui/footer.rs
++++ b/src/ui/footer.rs
+@@ -10,6 +10,7 @@ use super::{
+ };
+ use crate::search::Hit;
+ 
++const START_TIMER: &str = "Start Timer";
+ const INSET: f32 = 14.0;
+ const MARK: f32 = 17.0;
+ const LABEL: f32 = 13.0;
+@@ -18,8 +19,13 @@ const KEY_GLYPH: f32 = 12.0;
+ 
+ fn primary_action(hit: &Hit) -> String {
+     let verb = match hit {
+-        Hit::App(_) => "Open",
++        Hit::App(_) | Hit::File(_) | Hit::Settings(_) => "Open",
+         Hit::Plugin(_) => "Run",
++        Hit::Calculation(_) => "Copy",
++        Hit::Web(_) => "Search",
++        Hit::Action { verb, .. } => verb,
++        Hit::PickTimer { .. } => "Choose",
++        Hit::Clipboard(_) => "Copy",
+     };
+     format!("{verb} {}", kind(hit))
+ }
+@@ -33,13 +39,14 @@ fn lucide(launcher: Launcher, name: &str, size: f32) -> impl View + Styled {
+ }
+ 
+ pub fn footer(launcher: Launcher) -> impl View {
+-    let action = move |runtime: &mut Runtime| selected_hit(runtime, launcher);
+-    let label = text(bind(move |runtime| {
+-        action(runtime)
+-            .as_ref()
+-            .map(primary_action)
+-            .unwrap_or_default()
+-    }))
++    let action = move |runtime: &mut Runtime| {
++        if launcher.timer_picker.with(runtime, Option::is_some) {
++            Some(START_TIMER.to_owned())
++        } else {
++            selected_hit(runtime, launcher).as_ref().map(primary_action)
++        }
++    };
++    let label = text(bind(move |runtime| action(runtime).unwrap_or_default()))
+     .text_size(LABEL)
+     .font_weight(500)
+     .text_color(bind(move |runtime| launcher.palette(runtime).text));
+diff --git a/src/ui/keys.rs b/src/ui/keys.rs
+index 84b43f1..a66c70d 100644
+--- a/src/ui/keys.rs
++++ b/src/ui/keys.rs
+@@ -4,14 +4,18 @@ use crownui::{
+ };
+ 
+ use super::{
+-    activate::activate,
++    activate::{activate, copy, preview, reveal},
+     query::edit,
+     results::{fitted, selected_hit},
+     state::Launcher,
+-    visibility,
++    timer_picker, visibility,
+ };
+ 
+ pub fn down(cx: &mut Cx, launcher: Launcher, event: &mut Event<KeyboardEvent>) {
++    if launcher.timer_picker.with(cx, Option::is_some) {
++        timer_picker::down(cx, launcher, event);
++        return;
++    }
+     let modifiers = event.modifiers;
+     let command = modifiers.ctrl_key || modifiers.meta_key;
+     match &event.key {
+@@ -24,7 +28,21 @@ pub fn down(cx: &mut Cx, launcher: Launcher, event: &mut Event<KeyboardEvent>) {
+         }
+         Key::Named(NamedKey::Enter) => {
+             if let Some(hit) = selected_hit(cx, launcher) {
+-                activate(cx, launcher, &hit);
++                if command {
++                    reveal(cx, launcher, &hit);
++                } else {
++                    activate(cx, launcher, &hit);
++                }
++            }
++        }
++        Key::Character(character) if command && character.eq_ignore_ascii_case(&'c') => {
++            if let Some(hit) = selected_hit(cx, launcher) {
++                copy(cx, launcher, &hit);
++            }
++        }
++        Key::Character(character) if command && character.eq_ignore_ascii_case(&'y') => {
++            if let Some(hit) = selected_hit(cx, launcher) {
++                preview(cx, launcher, &hit);
+             }
+         }
+         Key::Named(NamedKey::ArrowDown) => step(cx, launcher, 1),
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 6fa8004..c7cfad2 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -17,11 +17,14 @@ mod query;
+ mod results;
+ mod search_bar;
+ mod state;
++mod timer_picker;
+ mod visibility;
+ 
+ use crownui::{
+     kit::{self, Theme},
+-    prelude::{Capabilities, Listeners, Styled, Vector, View, bind, component, vstack, zstack},
++    prelude::{
++        Capabilities, Listeners, Styled, Vector, View, bind, component, show, vstack, zstack,
++    },
+ };
+ 
+ pub use catcher::catcher;
+@@ -29,6 +32,7 @@ pub use follow::Links;
+ use glass::glass;
+ pub use palette::Palette;
+ pub use state::Launcher;
++pub use timer_picker::TimerPicker;
+ pub use visibility::Observers;
+ 
+ use crate::catalog::Catalog;
+@@ -64,7 +68,14 @@ fn window(launcher: Launcher) -> impl View {
+     let content = vstack((
+         search_bar::search_bar(launcher),
+         hairline(launcher),
+-        results::results(launcher),
++        show(
++            bind(move |runtime| launcher.timer_picker.with(runtime, Option::is_some)),
++            move || timer_picker::picker(launcher),
++            move || results::results(launcher),
++        )
++        .w_full()
++        .flex_1()
++        .min_h(0.0),
+     ))
+     .w_full()
+     .flex_1()
+diff --git a/src/ui/query.rs b/src/ui/query.rs
+index 59da324..5db0b84 100644
+--- a/src/ui/query.rs
++++ b/src/ui/query.rs
+@@ -2,12 +2,16 @@ use crownui::prelude::Cx;
+ 
+ use super::state::Launcher;
+ use crate::{
++    actions, calculator, clipboard, convert, files,
+     plugins::PluginCommand,
+-    search::{Query, Results, Selection},
++    search::{LocalFinds, Query, Results, Selection},
++    settings_pages,
+ };
+ 
+ /// More than the list ever shows.
+ const APP_RESULTS: usize = 12;
++const FILE_RESULTS: usize = 8;
++const RELATED_RESULTS: u32 = 5;
+ 
+ /// Changes the query and searches again: the apps at once, the plugins as they answer.
+ pub fn edit(cx: &mut Cx, launcher: Launcher, change: impl FnOnce(&mut String)) {
+@@ -21,14 +25,96 @@ pub fn edit(cx: &mut Cx, launcher: Launcher, change: impl FnOnce(&mut String)) {
+     launcher.send(cx, PluginCommand::Search(query));
+ }
+ 
+-/// Lists the apps matching the query afresh, dropping any plugin answers, with the top row
+-/// selected.
++/// Lists what the launcher finds itself afresh (the calculator's answer, the apps and the
++/// files), dropping any plugin answers, with the top row selected.
+ pub fn list_apps(cx: &mut Cx, launcher: Launcher) {
+     let query = launcher.query.get(cx);
+-    let found = launcher.catalog.with(cx, |catalog| {
++    if launcher.clipboard_view.get(cx) {
++        let found = launcher.clipboard.with(cx, |history| {
++            Results::clipboard_history(&query, &clipboard::matching(history, &query))
++        });
++        launcher.results.set(cx, found);
++        launcher.selection.set(cx, Selection::default());
++        return;
++    }
++    let conversion = convert::convert(&query);
++    let calculation = conversion
++        .is_none()
++        .then(|| calculator::answer(&query))
++        .flatten();
++    let settings = settings_pages::search(&query);
++    let history = launcher.clipboard.get(cx);
++    let copies: Vec<_> = if files::worth_searching(&query) {
++        clipboard::matching(&history, &query)
++            .into_iter()
++            .take(clipboard::IN_SEARCH)
++            .collect()
++    } else {
++        Vec::new()
++    };
++    let mut found = launcher.catalog.with(cx, |catalog| {
+         let apps = catalog.search(&Query::new(&query), APP_RESULTS);
+-        Results::new(&query, &apps)
++        Results::new(
++            &query,
++            LocalFinds {
++                actions: actions::find(&query),
++                calculation,
++                conversion,
++                apps: &apps,
++                settings: &settings,
++                clipboard: &copies,
++            },
++        )
+     });
++    if files::worth_searching(&query) {
++        launcher
++            .results
++            .with(cx, |previous| found.keep_files_from(previous));
++    }
+     launcher.results.set(cx, found);
+     launcher.selection.set(cx, Selection::default());
++    search_files(cx, launcher, query);
++}
++
++/// Looks for files off the UI thread and adds them when they come, if the query is the same.
++fn search_files(cx: &mut Cx, launcher: Launcher, query: String) {
++    let search = files::begin();
++    if !files::worth_searching(&query) {
++        return;
++    }
++    let looked_for = query.clone();
++    let lookup = async move {
++        tokio::task::spawn_blocking(move || files::search(&looked_for, FILE_RESULTS, search))
++            .await
++            .ok()
++            .flatten()
++    };
++    let answered = query.clone();
++    cx.spawn(lookup, move |cx, hits| {
++        let Some(hits) = hits else {
++            return;
++        };
++        let mut results = launcher.results.get(cx);
++        if results.add_files(&answered, &hits) {
++            launcher.results.set(cx, results);
++        }
++    });
++    if files::worth_searching_by_meaning(&query) {
++        let asked = query.clone();
++        let nearby = async move {
++            tokio::task::spawn_blocking(move || files::related(&asked, RELATED_RESULTS, search))
++                .await
++                .ok()
++                .flatten()
++        };
++        cx.spawn(nearby, move |cx, related| {
++            let Some(related) = related else {
++                return;
++            };
++            let mut results = launcher.results.get(cx);
++            if results.add_related(&query, &related) {
++                launcher.results.set(cx, results);
++            }
++        });
++    }
+ }
+diff --git a/src/ui/results.rs b/src/ui/results.rs
+index 60eb3b2..4551176 100644
+--- a/src/ui/results.rs
++++ b/src/ui/results.rs
+@@ -43,6 +43,15 @@ pub fn kind(hit: &Hit) -> &'static str {
+     match hit {
+         Hit::App(_) => "Application",
+         Hit::Plugin(_) => "Command",
++        Hit::Calculation(_) => "Result",
++        Hit::File(path) if path.is_dir() => "Folder",
++        Hit::File(_) => "File",
++        Hit::Settings(_) => "Settings",
++        Hit::Web(_) => "Web",
++        Hit::Action { verb: "Copy", .. } => "Result",
++        Hit::Clipboard(_) => "Clipboard",
++        Hit::Action { verb: "Open", .. } => "Website",
++        Hit::Action { .. } | Hit::PickTimer { .. } => "Action",
+     }
+ }
+ 
+diff --git a/src/ui/search_bar.rs b/src/ui/search_bar.rs
+index fe7a680..ef91b0e 100644
+--- a/src/ui/search_bar.rs
++++ b/src/ui/search_bar.rs
+@@ -11,6 +11,7 @@ const TEXT: f32 = 19.0;
+ const CARET: (f32, f32) = (2.0, 22.0);
+ const CARET_GAP: f32 = 2.0;
+ const PROMPT: &str = "Search for apps and commands...";
++const CLIPBOARD_PROMPT: &str = "Search your clipboard history...";
+ 
+ pub fn search_bar(launcher: Launcher) -> impl View {
+     let line = show(
+@@ -36,7 +37,13 @@ fn caret(launcher: Launcher) -> impl View {
+ }
+ 
+ fn prompt(launcher: Launcher) -> impl View {
+-    text(PROMPT)
++    text(bind(move |runtime| {
++        if launcher.clipboard_view.get(runtime) {
++            CLIPBOARD_PROMPT.to_owned()
++        } else {
++            PROMPT.to_owned()
++        }
++    }))
+         .text_size(TEXT)
+         .text_color(bind(move |runtime| launcher.palette(runtime).placeholder))
+ }
+diff --git a/src/ui/state.rs b/src/ui/state.rs
+index 00d7eaa..04070da 100644
+--- a/src/ui/state.rs
++++ b/src/ui/state.rs
+@@ -10,10 +10,12 @@ use tokio::sync::mpsc::UnboundedSender;
+ use super::{
+     motion::{Motion, opacity},
+     palette::Palette,
++    timer_picker::TimerPicker,
+     visibility::Observers,
+ };
+ use crate::{
+     catalog::{Catalog, DesktopId, SharedCatalog},
++    clipboard::{ClipboardCommand, EntrySummary},
+     plugins::PluginCommand,
+     search::{Results, Selection},
+ };
+@@ -46,6 +48,13 @@ pub struct Launcher {
+     pub query: Signal<String>,
+     pub results: Signal<Results>,
+     pub selection: Signal<Selection>,
++    /// The last copies, newest first, as crownos-clipboard last told.
++    pub clipboard: Signal<Vec<EntrySummary>>,
++    /// Whether the list shows the clipboard history alone (Super+C) instead of a search.
++    pub clipboard_view: Signal<bool>,
++    pub clipboard_commands: Store<Option<UnboundedSender<ClipboardCommand>>>,
++    /// The timer dial, while it is open in place of the list.
++    pub timer_picker: Signal<Option<TimerPicker>>,
+     pub icons: Signal<HashMap<AppIcon, ImageId>>,
+     pub requested: Store<HashSet<AppIcon>>,
+     pub plugins: Store<Option<UnboundedSender<PluginCommand>>>,
+@@ -69,6 +78,10 @@ impl Launcher {
+             query: cx.signal(String::new()),
+             results: cx.signal(Results::default()),
+             selection: cx.signal(Selection::default()),
++            clipboard: cx.signal(Vec::new()),
++            clipboard_view: cx.signal(false),
++            clipboard_commands: cx.store(None),
++            timer_picker: cx.signal(None),
+             icons: cx.signal(HashMap::new()),
+             requested: cx.store(HashSet::new()),
+             plugins: cx.store(None),
+diff --git a/src/ui/timer_picker/dial.rs b/src/ui/timer_picker/dial.rs
+new file mode 100644
+index 0000000..d3d684b
+--- /dev/null
++++ b/src/ui/timer_picker/dial.rs
+@@ -0,0 +1,196 @@
++//! The dial: a ring with a minute mark for each minute, the length picked so far drawn round it
++//! in the accent colour from twelve o'clock, and a knob at its end. A drag or a click points the
++//! hand; the wheel turns it a minute a notch.
++
++use std::{
++    cell::Cell,
++    f32::consts::{FRAC_PI_2, TAU},
++};
++
++use crownui::{
++    ext::{DrawCommand, DrawList, Paint, Path, Stroke, WheelEvent},
++    prelude::{
++        Color, CornerRadii, Cx, Event, Listeners, Point, Rect, Runtime, Size, Styled, View, WHITE, bind,
++        canvas, text, vstack, zstack,
++    },
++};
++
++use crate::{
++    ui::state::Launcher,
++    util::arc::{arc_path, point_on_circle},
++};
++
++pub const DIAL: f32 = 248.0;
++const RING: f32 = 14.0;
++const KNOB_RADIUS: f32 = 12.0;
++const KNOB_RIM: f32 = 2.5;
++const MARK_GAP: f32 = 10.0;
++const SHORT_MARK: f32 = 5.0;
++const LONG_MARK: f32 = 11.0;
++/// The clock reads smaller once it shows hours, to stay inside the minute marks.
++const CLOCK_TEXT: (f32, f32) = (44.0, 34.0);
++const LENGTH_TEXT: f32 = 13.0;
++/// Pixels of trackpad scroll that turn the dial a minute.
++const PIXELS_PER_MINUTE: f32 = 24.0;
++/// The hours already under the hand show as a faint full ring this strong.
++const HOURS_RING_ALPHA: f32 = 0.28;
++const SHORT_MARK_ALPHA: f32 = 0.35;
++
++pub fn dial(launcher: Launcher) -> impl View {
++    let face = canvas(move |runtime, size, list| paint(runtime, launcher, size, list))
++        .size(DIAL)
++        .on_click(move |cx, event| point(cx, launcher, event.position))
++        .on_drag_start(move |cx, event| point(cx, launcher, event.position))
++        .on_drag(move |cx, event| point(cx, launcher, event.position))
++        .on_wheel(move |cx, event| turn(cx, launcher, event));
++    let readout = vstack((
++        text(bind(move |runtime| {
++            launcher
++                .timer_picker
++                .with(runtime, |picker| picker.as_ref().map(|picker| picker.clock()))
++                .unwrap_or_default()
++        }))
++        .text_size(bind(move |runtime| {
++            let has_hours = launcher.timer_picker.with(runtime, |picker| {
++                picker.as_ref().is_some_and(|picker| picker.seconds >= 3600)
++            });
++            if has_hours { CLOCK_TEXT.1 } else { CLOCK_TEXT.0 }
++        }))
++        .font_weight(600)
++        .text_color(bind(move |runtime| launcher.palette(runtime).text)),
++        text(bind(move |runtime| {
++            launcher
++                .timer_picker
++                .with(runtime, |picker| picker.as_ref().map(|picker| picker.length()))
++                .unwrap_or_default()
++        }))
++        .text_size(LENGTH_TEXT)
++        .text_color(bind(move |runtime| launcher.palette(runtime).muted)),
++    ))
++    .absolute()
++    .inset(0.0)
++    .items_center()
++    .justify_center()
++    .pointer_events_none();
++    zstack((face, readout)).size(DIAL).shrink(0.0)
++}
++
++fn paint(runtime: &mut Runtime, launcher: Launcher, size: Size, list: &mut DrawList) {
++    let Some((turns, hours)) = launcher.timer_picker.with(runtime, |picker| {
++        picker
++            .as_ref()
++            .map(|picker| (picker.hand_turns(), picker.full_hours()))
++    }) else {
++        return;
++    };
++    let palette = launcher.palette(runtime);
++    let presence = launcher.presence(runtime);
++    let accent = super::accent(runtime, launcher);
++    let center = Point::new(size.width / 2.0, size.height / 2.0);
++    let radius = size.width.min(size.height) / 2.0 - KNOB_RADIUS - KNOB_RIM;
++
++    let ring = Rect::from_xywh(
++        center.x - radius,
++        center.y - radius,
++        radius * 2.0,
++        radius * 2.0,
++    );
++    list.stroke(ring, CornerRadii::uniform(radius), RING, palette.keycap);
++    if hours > 0 {
++        list.stroke(
++            ring,
++            CornerRadii::uniform(radius),
++            RING,
++            Color {
++                a: accent.a * HOURS_RING_ALPHA,
++                ..accent
++            },
++        );
++    }
++    paint_minute_marks(list, center, radius - RING / 2.0 - MARK_GAP, palette.muted);
++
++    let start = -FRAC_PI_2;
++    let sweep = turns * TAU;
++    list.push(DrawCommand::StrokePath(
++        arc_path(center, radius, start, sweep),
++        Stroke::rounded(RING),
++        Paint::solid(accent),
++    ));
++    let knob = point_on_circle(center, radius, start + sweep);
++    let knob_rect = Rect::from_xywh(
++        knob.x - KNOB_RADIUS,
++        knob.y - KNOB_RADIUS,
++        KNOB_RADIUS * 2.0,
++        KNOB_RADIUS * 2.0,
++    );
++    list.fill(
++        knob_rect,
++        CornerRadii::uniform(KNOB_RADIUS),
++        Color {
++            a: presence,
++            ..WHITE
++        },
++    );
++    list.stroke(knob_rect, CornerRadii::uniform(KNOB_RADIUS), KNOB_RIM, accent);
++}
++
++/// Sixty marks inside the ring, longer every five minutes.
++fn paint_minute_marks(list: &mut DrawList, center: Point, outer: f32, color: Color) {
++    for minute in 0..60 {
++        let angle = minute as f32 / 60.0 * TAU - FRAC_PI_2;
++        let long = minute % 5 == 0;
++        let length = if long { LONG_MARK } else { SHORT_MARK };
++        let mark = Path::new()
++            .move_to(point_on_circle(center, outer, angle))
++            .line_to(point_on_circle(center, outer - length, angle));
++        let color = if long {
++            color
++        } else {
++            Color {
++                a: color.a * SHORT_MARK_ALPHA,
++                ..color
++            }
++        };
++        list.push(DrawCommand::StrokePath(
++            mark,
++            Stroke::rounded(if long { 2.0 } else { 1.5 }),
++            Paint::solid(color),
++        ));
++    }
++}
++
++/// Points the hand where the pointer is, from the middle of the dial.
++fn point(cx: &mut Cx, launcher: Launcher, position: Point) {
++    let (across, down) = (position.x - DIAL / 2.0, position.y - DIAL / 2.0);
++    if across.hypot(down) < KNOB_RADIUS {
++        return;
++    }
++    let turns = (across.atan2(-down) / TAU).rem_euclid(1.0);
++    launcher.timer_picker.update(cx, |picker| {
++        if let Some(picker) = picker {
++            picker.point_at(turns);
++        }
++    });
++}
++
++thread_local! {
++    /// Scroll not yet turned into whole minutes; a trackpad sends it a few pixels at a time.
++    static UNSPENT_SCROLL: Cell<f32> = const { Cell::new(0.0) };
++}
++
++fn turn(cx: &mut Cx, launcher: Launcher, event: &mut Event<WheelEvent>) {
++    event.stop_propagation();
++    let pixels = event.delta.to_pixels(PIXELS_PER_MINUTE).y;
++    let scrolled = UNSPENT_SCROLL.get() + pixels;
++    let whole = (scrolled / PIXELS_PER_MINUTE).trunc();
++    UNSPENT_SCROLL.set(scrolled - whole * PIXELS_PER_MINUTE);
++    let minutes = -whole as i32;
++    if minutes == 0 {
++        return;
++    }
++    launcher.timer_picker.update(cx, |picker| {
++        if let Some(picker) = picker {
++            picker.nudge(minutes);
++        }
++    });
++}
+diff --git a/src/ui/timer_picker/keys.rs b/src/ui/timer_picker/keys.rs
+new file mode 100644
+index 0000000..d0e28e6
+--- /dev/null
++++ b/src/ui/timer_picker/keys.rs
+@@ -0,0 +1,45 @@
++use crownui::{
++    ext::{Key, KeyboardEvent, NamedKey},
++    prelude::{Cx, Event},
++};
++
++use super::{TimerPicker, close, start};
++use crate::ui::state::Launcher;
++
++/// Minutes an arrow key changes the length by, with Shift held and without.
++const STEP: (i32, i32) = (5, 1);
++
++/// Takes a key while the dial is open: arrows turn it, digits type minutes, Enter starts the
++/// timer and Escape goes back to the list.
++pub fn down(cx: &mut Cx, launcher: Launcher, event: &mut Event<KeyboardEvent>) {
++    let step = if event.modifiers.shift_key {
++        STEP.0
++    } else {
++        STEP.1
++    };
++    match &event.key {
++        Key::Named(NamedKey::Escape) => close(cx, launcher),
++        Key::Named(NamedKey::Enter) => start(cx, launcher),
++        Key::Named(NamedKey::ArrowUp | NamedKey::ArrowRight) => {
++            change(cx, launcher, |picker| picker.nudge(step));
++        }
++        Key::Named(NamedKey::ArrowDown | NamedKey::ArrowLeft) => {
++            change(cx, launcher, |picker| picker.nudge(-step));
++        }
++        Key::Named(NamedKey::Backspace) => change(cx, launcher, TimerPicker::backspace),
++        Key::Character(digit) if digit.is_ascii_digit() => {
++            let digit = *digit;
++            change(cx, launcher, |picker| picker.type_digit(digit));
++        }
++        _ => return,
++    }
++    event.prevent_default();
++}
++
++fn change(cx: &mut Cx, launcher: Launcher, edit: impl FnOnce(&mut TimerPicker)) {
++    launcher.timer_picker.update(cx, |picker| {
++        if let Some(picker) = picker {
++            edit(picker);
++        }
++    });
++}
+diff --git a/src/ui/timer_picker/mod.rs b/src/ui/timer_picker/mod.rs
+new file mode 100644
+index 0000000..e689c2f
+--- /dev/null
++++ b/src/ui/timer_picker/mod.rs
+@@ -0,0 +1,143 @@
++//! Picking a timer's length when the request did not say it (`create a timer`, `remind me to
++//! stretch`): a dial in place of the list, with presets beside it. Enter starts the timer in the
++//! bar; Escape goes back to the list.
++
++mod dial;
++mod keys;
++pub mod model;
++
++use crownui::prelude::{
++    Color, Cx, Listeners, Runtime, Styled, View, WHITE, bind, hstack, text, vstack,
++};
++use jiff::{SignedDuration, Zoned};
++
++pub use keys::down;
++pub use model::TimerPicker;
++
++use super::{state::Launcher, visibility};
++use crate::util::{non_default_gpu::GpuPreference, process::spawn_detached};
++use model::PRESETS;
++
++const HEADING: f32 = 21.0;
++const DETAIL: f32 = 13.0;
++const CHIP_TEXT: f32 = 13.0;
++const CHIP_RADIUS: f32 = 10.0;
++const SIDE_WIDTH: f32 = 330.0;
++const HINT: &str = "Drag or scroll the dial · ↑ ↓ a minute · type minutes";
++
++pub fn open(cx: &mut Cx, launcher: Launcher, heading: String, label: Option<String>) {
++    launcher
++        .timer_picker
++        .set(cx, Some(TimerPicker::new(heading, label)));
++}
++
++pub fn close(cx: &mut Cx, launcher: Launcher) {
++    launcher.timer_picker.set(cx, None);
++}
++
++/// Starts the timer in the bar and hides the launcher.
++pub fn start(cx: &mut Cx, launcher: Launcher) {
++    let Some(picker) = launcher.timer_picker.get(cx) else {
++        return;
++    };
++    spawn_detached(picker.command(), GpuPreference::Default);
++    close(cx, launcher);
++    visibility::set(cx, launcher, false);
++}
++
++pub fn picker(launcher: Launcher) -> impl View {
++    let side = vstack((
++        text(bind(move |runtime| read(runtime, launcher, |picker| picker.heading.clone())))
++            .text_size(HEADING)
++            .font_weight(600)
++            .text_color(bind(move |runtime| launcher.palette(runtime).text)),
++        text(bind(move |runtime| read(runtime, launcher, ends_at)))
++            .text_size(DETAIL)
++            .mt(4.0)
++            .text_color(bind(move |runtime| launcher.palette(runtime).muted)),
++        presets(launcher).mt(20.0),
++        text(HINT)
++            .text_size(DETAIL - 1.0)
++            .mt(22.0)
++            .text_color(bind(move |runtime| launcher.palette(runtime).placeholder)),
++    ))
++    .w(SIDE_WIDTH);
++    hstack((dial::dial(launcher), side))
++        .w_full()
++        .flex_1()
++        .min_h(0.0)
++        .gap(44.0)
++        .items_center()
++        .justify_center()
++}
++
++fn presets(launcher: Launcher) -> impl View + Styled {
++    let chips: Vec<_> = PRESETS
++        .iter()
++        .map(|&(seconds, name)| {
++            let picked = move |runtime: &mut Runtime| {
++                read(runtime, launcher, |picker| picker.seconds == seconds)
++            };
++            text(name)
++                .text_size(CHIP_TEXT)
++                .font_weight(500)
++                .px(12.0)
++                .py(6.0)
++                .rounded(CHIP_RADIUS)
++                .text_color(bind(move |runtime| {
++                    if picked(runtime) {
++                        Color {
++                            a: launcher.presence(runtime),
++                            ..WHITE
++                        }
++                    } else {
++                        launcher.palette(runtime).text
++                    }
++                }))
++                .bg(bind(move |runtime| {
++                    if picked(runtime) {
++                        accent(runtime, launcher)
++                    } else {
++                        launcher.palette(runtime).keycap
++                    }
++                }))
++                .on_click(move |cx, event| {
++                    event.stop_propagation();
++                    launcher.timer_picker.update(cx, |picker| {
++                        if let Some(picker) = picker {
++                            picker.set(seconds);
++                        }
++                    });
++                })
++        })
++        .collect();
++    hstack(chips).flex_wrap().gap(8.0).w_full()
++}
++
++/// The theme's accent, faded as far as the window has faded in.
++pub fn accent(runtime: &mut Runtime, launcher: Launcher) -> Color {
++    let accent = launcher.theme.with(runtime, |theme| theme.accent.end);
++    Color {
++        a: accent.a * launcher.presence(runtime),
++        ..accent
++    }
++}
++
++/// `Ends at 3:47 PM`, from the clock now.
++fn ends_at(picker: &TimerPicker) -> String {
++    let now = Zoned::now();
++    now.checked_add(SignedDuration::from_secs(i64::from(picker.seconds)))
++        .map(|end| format!("Ends at {}", end.strftime("%-I:%M %p")))
++        .unwrap_or_default()
++}
++
++fn read<T: Default>(
++    runtime: &mut Runtime,
++    launcher: Launcher,
++    look: impl FnOnce(&TimerPicker) -> T,
++) -> T {
++    launcher
++        .timer_picker
++        .with(runtime, |picker| picker.as_ref().map(look))
++        .unwrap_or_default()
++}
+diff --git a/src/ui/timer_picker/model.rs b/src/ui/timer_picker/model.rs
+new file mode 100644
+index 0000000..6fab27d
+--- /dev/null
++++ b/src/ui/timer_picker/model.rs
+@@ -0,0 +1,188 @@
++//! The timer dial's state: the length picked so far, as the dial, the keys, the presets or the
++//! typed minutes set it.
++
++use crate::actions::{describe_length, timer_command};
++
++const MINUTE: u32 = 60;
++const HOUR: u32 = 60 * MINUTE;
++/// The longest timer the dial sets: a day less a minute.
++const LONGEST: u32 = 24 * HOUR - MINUTE;
++const FIRST_LENGTH: u32 = 5 * MINUTE;
++/// Typed minutes stop at this many digits.
++const MOST_DIGITS: usize = 4;
++/// Turning past twelve o'clock from this close adds or takes away an hour.
++const WRAP_MINUTES: u32 = 15;
++
++pub const PRESETS: &[(u32, &str)] = &[
++    (MINUTE, "1 min"),
++    (3 * MINUTE, "3 min"),
++    (5 * MINUTE, "5 min"),
++    (10 * MINUTE, "10 min"),
++    (15 * MINUTE, "15 min"),
++    (20 * MINUTE, "20 min"),
++    (30 * MINUTE, "30 min"),
++    (45 * MINUTE, "45 min"),
++    (HOUR, "1 hour"),
++    (2 * HOUR, "2 hours"),
++];
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct TimerPicker {
++    pub seconds: u32,
++    pub heading: String,
++    pub label: Option<String>,
++    /// Minutes typed on the keyboard, while the person types them.
++    typed: String,
++}
++
++impl TimerPicker {
++    pub fn new(heading: String, label: Option<String>) -> Self {
++        Self {
++            seconds: FIRST_LENGTH,
++            heading,
++            label,
++            typed: String::new(),
++        }
++    }
++
++    pub fn set(&mut self, seconds: u32) {
++        self.seconds = seconds.clamp(MINUTE, LONGEST);
++        self.typed.clear();
++    }
++
++    /// Adds `minutes`, or takes them away when negative.
++    pub fn nudge(&mut self, minutes: i32) {
++        let seconds = i64::from(self.seconds) + i64::from(minutes) * i64::from(MINUTE);
++        self.set(u32::try_from(seconds.max(0)).unwrap_or(LONGEST));
++    }
++
++    /// Typing `25` sets 25 minutes; `90` sets an hour and a half.
++    pub fn type_digit(&mut self, digit: char) {
++        if !digit.is_ascii_digit() || self.typed.len() >= MOST_DIGITS {
++            return;
++        }
++        self.typed.push(digit);
++        self.apply_typed();
++    }
++
++    pub fn backspace(&mut self) {
++        if self.typed.pop().is_some() && !self.typed.is_empty() {
++            self.apply_typed();
++        }
++    }
++
++    fn apply_typed(&mut self) {
++        let minutes: u32 = self.typed.parse().unwrap_or(0);
++        self.seconds = (minutes * MINUTE).clamp(MINUTE, LONGEST);
++    }
++
++    /// Points the hand at `turns` of the way round from twelve o'clock (0 to 1). The hours stay,
++    /// except that turning past twelve adds one, or takes one away going back.
++    pub fn point_at(&mut self, turns: f32) {
++        let hours = self.seconds / HOUR;
++        let minute_before = self.seconds % HOUR / MINUTE;
++        let minute = ((turns.rem_euclid(1.0) * 60.0).round() as u32) % 60;
++        let forward_past_twelve = minute_before >= 60 - WRAP_MINUTES && minute < WRAP_MINUTES;
++        let back_past_twelve = minute_before < WRAP_MINUTES && minute >= 60 - WRAP_MINUTES;
++        let hours = if forward_past_twelve {
++            hours + 1
++        } else if back_past_twelve && hours > 0 {
++            hours - 1
++        } else if back_past_twelve {
++            self.set(MINUTE);
++            return;
++        } else {
++            hours
++        };
++        self.set(hours * HOUR + minute * MINUTE);
++    }
++
++    /// How far round the hand is: the minutes past the hour as a part of a turn, a full turn
++    /// on the hour.
++    pub fn hand_turns(&self) -> f32 {
++        let past_hour = self.seconds % HOUR;
++        if past_hour == 0 {
++            1.0
++        } else {
++            past_hour as f32 / HOUR as f32
++        }
++    }
++
++    /// Whole hours under the hand.
++    pub fn full_hours(&self) -> u32 {
++        (self.seconds - 1) / HOUR
++    }
++
++    /// `5:00` or `1:30:00`.
++    pub fn clock(&self) -> String {
++        let (hours, minutes, seconds) = (
++            self.seconds / HOUR,
++            self.seconds % HOUR / MINUTE,
++            self.seconds % MINUTE,
++        );
++        if hours > 0 {
++            format!("{hours}:{minutes:02}:{seconds:02}")
++        } else {
++            format!("{minutes}:{seconds:02}")
++        }
++    }
++
++    pub fn length(&self) -> String {
++        describe_length(u64::from(self.seconds))
++    }
++
++    pub fn command(&self) -> Vec<String> {
++        timer_command(u64::from(self.seconds), self.label.as_deref())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn keys_and_typing_set_the_length() {
++        let mut picker = TimerPicker::new("New Timer".to_owned(), None);
++        assert_eq!(picker.clock(), "5:00");
++        picker.nudge(1);
++        assert_eq!(picker.seconds, 6 * MINUTE);
++        picker.nudge(-60);
++        assert_eq!(picker.seconds, MINUTE);
++        picker.type_digit('9');
++        picker.type_digit('0');
++        assert_eq!(picker.clock(), "1:30:00");
++        picker.backspace();
++        assert_eq!(picker.seconds, 9 * MINUTE);
++    }
++
++    #[test]
++    fn the_dial_keeps_hours_and_wraps_at_twelve() {
++        let mut picker = TimerPicker::new("New Timer".to_owned(), None);
++        picker.point_at(0.25);
++        assert_eq!(picker.seconds, 15 * MINUTE);
++        picker.point_at(0.9);
++        picker.point_at(0.05);
++        assert_eq!(picker.seconds, HOUR + 3 * MINUTE);
++        picker.point_at(0.95);
++        assert_eq!(picker.seconds, 57 * MINUTE);
++        picker.point_at(0.05);
++        picker.point_at(0.0);
++        picker.point_at(0.95);
++        assert_eq!(picker.seconds, 57 * MINUTE);
++    }
++
++    #[test]
++    fn the_hand_shows_minutes_past_the_hour() {
++        let mut picker = TimerPicker::new("New Timer".to_owned(), None);
++        picker.set(HOUR);
++        assert_eq!((picker.hand_turns(), picker.full_hours()), (1.0, 0));
++        picker.set(HOUR + 15 * MINUTE);
++        assert_eq!((picker.hand_turns(), picker.full_hours()), (0.25, 1));
++    }
++
++    #[test]
++    fn a_reminder_keeps_its_label() {
++        let picker = TimerPicker::new("Remind me to stretch".to_owned(), Some("stretch".to_owned()));
++        assert_eq!(picker.command().last().map(String::as_str), Some("stretch"));
++    }
++}
+diff --git a/src/ui/visibility.rs b/src/ui/visibility.rs
+index af98903..f3f20c0 100644
+--- a/src/ui/visibility.rs
++++ b/src/ui/visibility.rs
+@@ -36,6 +36,8 @@ pub fn set(cx: &mut Cx, launcher: Launcher, shown: bool) {
+         follow::rescan(cx, launcher);
+     } else {
+         cx.set_keyboard_interactivity(KeyboardInteractivity::None);
++        launcher.timer_picker.set(cx, None);
++        launcher.clipboard_view.set(cx, false);
+         launcher.query.set(cx, String::new());
+         query::list_apps(cx, launcher);
+     }
+diff --git a/src/util/arc.rs b/src/util/arc.rs
+new file mode 100644
+index 0000000..d23c3ce
+--- /dev/null
++++ b/src/util/arc.rs
+@@ -0,0 +1,42 @@
++//! Circular arcs as paths, from cubic Bézier curves of at most a quarter turn each.
++
++use std::f32::consts::{FRAC_PI_2, TAU};
++
++use crownui::{ext::Path, prelude::Point};
++
++/// The point at `angle` radians on the circle; 0 is three o'clock, angles grow clockwise on
++/// screen.
++pub fn point_on_circle(center: Point, radius: f32, angle: f32) -> Point {
++    Point::new(
++        center.x + radius * angle.cos(),
++        center.y + radius * angle.sin(),
++    )
++}
++
++/// The arc from `start` through `sweep` radians, clockwise on screen.
++pub fn arc_path(center: Point, radius: f32, start: f32, sweep: f32) -> Path {
++    let sweep = sweep.clamp(-TAU, TAU);
++    let pieces = (sweep.abs() / FRAC_PI_2).ceil().max(1.0) as usize;
++    let step = sweep / pieces as f32;
++    // How far the control points sit along the tangent, for a curve that best fits the arc.
++    let handle = 4.0 / 3.0 * (step / 4.0).tan() * radius;
++    let mut path = Path::new().move_to(point_on_circle(center, radius, start));
++    for piece in 0..pieces {
++        let from = start + step * piece as f32;
++        let to = from + step;
++        let (from_point, to_point) = (
++            point_on_circle(center, radius, from),
++            point_on_circle(center, radius, to),
++        );
++        let first = Point::new(
++            from_point.x - handle * from.sin(),
++            from_point.y + handle * from.cos(),
++        );
++        let second = Point::new(
++            to_point.x + handle * to.sin(),
++            to_point.y - handle * to.cos(),
++        );
++        path = path.cubic_to(first, second, to_point);
++    }
++    path
++}
+diff --git a/src/util/mod.rs b/src/util/mod.rs
+index da307f4..0d0fddd 100644
+--- a/src/util/mod.rs
++++ b/src/util/mod.rs
+@@ -1,3 +1,4 @@
++pub mod arc;
+ pub mod locale;
+ pub mod lock;
+ pub mod non_default_gpu;
+diff --git a/src/util/xdg.rs b/src/util/xdg.rs
+index 778756b..bd696be 100644
+--- a/src/util/xdg.rs
++++ b/src/util/xdg.rs
+@@ -7,17 +7,22 @@ use std::{
+ const APPLICATIONS: &str = "applications";
+ const LOCAL_DATA: &str = ".local/share";
+ const SYSTEM_DATA: &str = "/usr/local/share:/usr/share";
++/// The macOS-style folder of GUI apps, one `<Name>.app` bundle each. It comes first, so its
++/// bundles shadow the same desktop ids in the XDG folders.
++pub const APPLICATIONS_FOLDER: &str = "/Applications";
+ 
+-/// Where applications are installed, the user's own first so they shadow the system's.
++/// Where applications are installed: `/Applications`, then the user's own, then the system's.
+ pub fn application_dirs() -> Vec<PathBuf> {
+-    data_dirs(
++    let xdg_dirs = data_dirs(
+         env::var_os("XDG_DATA_HOME"),
+         env::var_os("HOME"),
+         env::var_os("XDG_DATA_DIRS"),
+     )
+     .into_iter()
+-    .map(|dir| dir.join(APPLICATIONS))
+-    .collect()
++    .map(|dir| dir.join(APPLICATIONS));
++    std::iter::once(PathBuf::from(APPLICATIONS_FOLDER))
++        .chain(xdg_dirs)
++        .collect()
+ }
+ 
+ /// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, each falling back to its default when unset or empty;

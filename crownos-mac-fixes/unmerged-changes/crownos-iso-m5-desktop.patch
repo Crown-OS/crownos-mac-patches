@@ -1,0 +1,325 @@
+From 9607e7cc45367db2248afdf1e86eb6637f3a8f32 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:31 +0530
+Subject: [PATCH] Add /Applications bundles, Neovim app, time servers helper
+
+- app-bundle and its pacman hook keep /Applications in step with the
+  installed apps.
+- crownos-neovim: Neovim in a window of its own, as an app.
+- crownos-time-servers and its polkit action, for Settings > Date & Time.
+- crownos-desktop draws with Vulkan unless CROWN_RENDER_API says otherwise.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ .../applications-folder/app-bundle            | 143 ++++++++++++++++++
+ .../crownos-applications.hook                 |  11 ++
+ .../crownos-neovim.desktop                    |  12 ++
+ .../applications-folder/neovim-window         |  17 +++
+ .../applications-folder/nvim-hidden.desktop   |   6 +
+ .../crownos-base/session/crownos-desktop      |   3 +
+ .../crownos-base/time/crownos-time-servers    |  34 +++++
+ .../crownos-base/time/org.crownos.time.policy |  16 ++
+ 8 files changed, 242 insertions(+)
+ create mode 100755 packaging/crownos-base/applications-folder/app-bundle
+ create mode 100644 packaging/crownos-base/applications-folder/crownos-applications.hook
+ create mode 100644 packaging/crownos-base/applications-folder/crownos-neovim.desktop
+ create mode 100644 packaging/crownos-base/applications-folder/neovim-window
+ create mode 100644 packaging/crownos-base/applications-folder/nvim-hidden.desktop
+ create mode 100644 packaging/crownos-base/time/crownos-time-servers
+ create mode 100644 packaging/crownos-base/time/org.crownos.time.policy
+
+diff --git a/packaging/crownos-base/applications-folder/app-bundle b/packaging/crownos-base/applications-folder/app-bundle
+new file mode 100755
+index 0000000..7bc3ec7
+--- /dev/null
++++ b/packaging/crownos-base/applications-folder/app-bundle
+@@ -0,0 +1,143 @@
++#!/bin/bash
++# Makes and updates CrownOS app bundles in /Applications.
++#
++#   app-bundle sync                         mirror the GUI apps that packages install
++#   app-bundle make <desktop> <executable>  bundle an app with its own executable
++#
++# A bundle is a <Name>.app folder:
++#   run           a symlink to the real start command: the executable in the bundle (make)
++#                 or the program that the package installs (sync)
++#   icon.<ext>    the app icon, found in the icon themes
++#   <id>.desktop  a desktop entry that starts the real command and shows `icon.<ext>`.
++#                 Exec names the real file, not `run`, so the process keeps its own name.
++#   Info.ron      the manifest: format, name, id, kind (CrownOS or Package) and source
++# `sync` changes only bundles of kind Package. It never changes a CrownOS bundle.
++set -euo pipefail
++
++applications=${CROWNOS_APPLICATIONS:-/Applications}
++sources=${CROWNOS_DESKTOP_SOURCES:-/usr/share/applications}
++icon_roots=(/usr/share/icons/CrownOS-dark /usr/share/icons/hicolor /usr/share/icons/Adwaita /usr/share/icons)
++icon_sizes=(scalable 512x512 256x256 192x192 128x128 96x96 64x64 48x48)
++shopt -s nullglob
++
++desktop_value() {
++    sed -n "/^\[Desktop Entry\]/,/^\[/{s/^$2=//p}" "$1" | head -n 1
++}
++
++is_gui_app() {
++    [[ $(desktop_value "$1" Type) == Application ]] &&
++        [[ $(desktop_value "$1" NoDisplay) != true ]] &&
++        [[ $(desktop_value "$1" Hidden) != true ]] &&
++        [[ $(desktop_value "$1" Terminal) != true ]] &&
++        [[ -n $(desktop_value "$1" Name) ]]
++}
++
++bundle_kind() {
++    sed -n 's/^ *kind: *\([A-Za-z]*\).*/\1/p' "$1/Info.ron" 2>/dev/null | head -n 1
++}
++
++find_icon() {
++    local icon=$1 root size file
++    [[ -z $icon ]] && return 1
++    if [[ $icon == /* ]]; then
++        [[ -f $icon ]] && { printf '%s' "$icon"; return 0; }
++        return 1
++    fi
++    for root in "${icon_roots[@]}"; do
++        for size in "${icon_sizes[@]}"; do
++            for file in "$root/$size/apps/$icon".{svg,png} "$root/apps/$size/$icon".{svg,png}; do
++                [[ -f $file ]] && { printf '%s' "$file"; return 0; }
++            done
++        done
++    done
++    for file in /usr/share/pixmaps/"$icon".{svg,png}; do
++        [[ -f $file ]] && { printf '%s' "$file"; return 0; }
++    done
++    return 1
++}
++
++write_bundle() {
++    local desktop=$1 bundle=$2 kind=$3 command=$4 id name icon_file icon_path
++    id=$(basename -- "$desktop")
++    name=$(desktop_value "$desktop" Name)
++    mkdir -p -- "$bundle"
++    icon_path=
++    if icon_file=$(find_icon "$(desktop_value "$desktop" Icon)"); then
++        rm -f -- "$bundle"/icon.*
++        icon_path=$bundle/icon.${icon_file##*.}
++        ln -sfn -- "$icon_file" "$icon_path"
++    fi
++    ln -sfn -- "$command" "$bundle/run"
++    sed -E -e "/^\[Desktop Entry\]/,/^\[/{s|^Exec=[^ ]*|Exec=\"$command\"|" \
++        -e "${icon_path:+s|^Icon=.*|Icon=$icon_path|}}" "$desktop" >"$bundle/$id.new"
++    mv -f -- "$bundle/$id.new" "$bundle/$id"
++    cat >"$bundle/Info.ron" <<EOF
++(
++    format: 1,
++    name: "${name//\"/\\\"}",
++    id: "$id",
++    kind: $kind,
++    source: "$desktop",
++    command: "$command",
++)
++EOF
++}
++
++bundle_path() {
++    local name=${1//\//-}
++    printf '%s/%s.app' "$applications" "${name#.}"
++}
++
++owner_of_id() {
++    local bundle
++    for bundle in "$applications"/*.app; do
++        [[ -e $bundle/$1 ]] && { printf '%s' "$bundle"; return 0; }
++    done
++    return 1
++}
++
++sync_packages() {
++    local bundle source id program target existing
++    mkdir -p -- "$applications"
++    for bundle in "$applications"/*.app; do
++        [[ $(bundle_kind "$bundle") == Package ]] || continue
++        source=$(sed -n 's/^ *source: *"\(.*\)",$/\1/p' "$bundle/Info.ron")
++        if [[ -f $source ]] && is_gui_app "$source"; then
++            continue
++        fi
++        rm -rf -- "$bundle"
++    done
++    for source in "$sources"/*.desktop; do
++        is_gui_app "$source" || continue
++        id=$(basename -- "$source")
++        if existing=$(owner_of_id "$id"); then
++            [[ $(bundle_kind "$existing") == Package ]] || continue
++            bundle=$existing
++        else
++            bundle=$(bundle_path "$(desktop_value "$source" Name)")
++            [[ -e $bundle ]] && bundle="${bundle%.app} (${id%.desktop}).app"
++        fi
++        program=$(desktop_value "$source" Exec)
++        program=${program%% *}
++        target=$(command -v -- "$program" || true)
++        [[ -n $target ]] || continue
++        write_bundle "$source" "$bundle" Package "$target"
++    done
++}
++
++make_bundle() {
++    local desktop=$1 executable=$2 bundle binary
++    bundle=$(bundle_path "$(desktop_value "$desktop" Name)")
++    binary=$bundle/$(basename -- "$executable")
++    mkdir -p -- "$bundle"
++    install -m755 -- "$executable" "$binary.new"
++    mv -f -- "$binary.new" "$binary"
++    write_bundle "$desktop" "$bundle" CrownOS "$binary"
++    printf '%s' "$bundle"
++}
++
++case ${1:-} in
++    sync) sync_packages ;;
++    make) make_bundle "$2" "$3" ;;
++    *) echo "usage: app-bundle sync | make <desktop> <executable>" >&2; exit 2 ;;
++esac
+diff --git a/packaging/crownos-base/applications-folder/crownos-applications.hook b/packaging/crownos-base/applications-folder/crownos-applications.hook
+new file mode 100644
+index 0000000..f9de47e
+--- /dev/null
++++ b/packaging/crownos-base/applications-folder/crownos-applications.hook
+@@ -0,0 +1,11 @@
++[Trigger]
++Type = Path
++Operation = Install
++Operation = Upgrade
++Operation = Remove
++Target = usr/share/applications/*.desktop
++
++[Action]
++Description = Updating the /Applications folder...
++When = PostTransaction
++Exec = /usr/lib/crownos/app-bundle sync
+diff --git a/packaging/crownos-base/applications-folder/crownos-neovim.desktop b/packaging/crownos-base/applications-folder/crownos-neovim.desktop
+new file mode 100644
+index 0000000..4cd37a7
+--- /dev/null
++++ b/packaging/crownos-base/applications-folder/crownos-neovim.desktop
+@@ -0,0 +1,12 @@
++[Desktop Entry]
++Type=Application
++Name=Neovim
++GenericName=Text Editor
++Comment=Edit text files in Neovim, in a window of its own
++Exec=/usr/lib/crownos/neovim-window %F
++Icon=nvim
++Terminal=false
++StartupWMClass=neovim
++Categories=Utility;TextEditor;Development;
++Keywords=Text;editor;vim;nvim;code;
++MimeType=text/plain;text/markdown;text/x-markdown;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/rust;text/x-rust;text/x-python;text/x-python3;text/x-script.python;text/x-shellscript;application/x-shellscript;text/x-toml;application/toml;application/json;application/x-yaml;application/yaml;text/x-yaml;application/xml;text/xml;text/css;text/javascript;application/javascript;text/x-go;text/x-java;text/x-lua;text/x-log;text/x-makefile;text/x-cmake;text/csv;text/x-diff;text/x-patch;text/x-tex;inode/directory;
+diff --git a/packaging/crownos-base/applications-folder/neovim-window b/packaging/crownos-base/applications-folder/neovim-window
+new file mode 100644
+index 0000000..5d07c5a
+--- /dev/null
++++ b/packaging/crownos-base/applications-folder/neovim-window
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# Opens Neovim in a terminal window of its own, so that it acts as a normal app.
++# The window starts in the folder of the first file, or in the folder given, so
++# that Neovim takes that folder as the project.
++folder=$HOME
++for argument in "$@"; do
++    case $argument in
++    -*) continue ;;
++    esac
++    if [ -d "$argument" ]; then
++        folder=$argument
++    else
++        folder=$(dirname -- "$argument")
++    fi
++    break
++done
++exec kitty --class neovim --title Neovim --directory "$folder" nvim "$@"
+diff --git a/packaging/crownos-base/applications-folder/nvim-hidden.desktop b/packaging/crownos-base/applications-folder/nvim-hidden.desktop
+new file mode 100644
+index 0000000..279d561
+--- /dev/null
++++ b/packaging/crownos-base/applications-folder/nvim-hidden.desktop
+@@ -0,0 +1,6 @@
++[Desktop Entry]
++Type=Application
++Name=Neovim (terminal)
++Exec=nvim %F
++Terminal=true
++NoDisplay=true
+diff --git a/packaging/crownos-base/session/crownos-desktop b/packaging/crownos-base/session/crownos-desktop
+index b32c6a4..ba7b762 100755
+--- a/packaging/crownos-base/session/crownos-desktop
++++ b/packaging/crownos-base/session/crownos-desktop
+@@ -6,6 +6,9 @@ export XDG_SESSION_TYPE=wayland
+ export XDG_ICON_THEME=CrownOS-dark
+ export CROWN_BACKEND=kms
+ export LIBSEAT_BACKEND=logind
++# Draw with Vulkan unless the person picked another API. On Apple GPUs the GL
++# driver spends far more CPU per frame than the Vulkan one, and animations stutter.
++export CROWN_RENDER_API="${CROWN_RENDER_API:-vulkan}"
+ 
+ /usr/lib/crownos/refresh-shipped-dotfiles || true
+ 
+diff --git a/packaging/crownos-base/time/crownos-time-servers b/packaging/crownos-base/time/crownos-time-servers
+new file mode 100644
+index 0000000..f546db4
+--- /dev/null
++++ b/packaging/crownos-base/time/crownos-time-servers
+@@ -0,0 +1,34 @@
++#!/bin/sh
++# Sets the time servers that systemd-timesyncd asks, then asks them again.
++#
++#   crownos-time-servers automatic        use the distribution's servers
++#   crownos-time-servers <host>...        use these servers, in this order
++#
++# Run as root through pkexec (polkit action org.crownos.time.servers).
++set -eu
++
++folder=/etc/systemd/timesyncd.conf.d
++file=$folder/50-crownos.conf
++
++if [ "$#" -eq 0 ]; then
++    echo "crownos-time-servers: name the servers, or say automatic" >&2
++    exit 2
++fi
++
++if [ "$1" = automatic ]; then
++    rm -f "$file"
++else
++    for host in "$@"; do
++        case $host in
++        *[!A-Za-z0-9.-]* | "" | .* | -*)
++            echo "crownos-time-servers: \"$host\" is not a server name" >&2
++            exit 2
++            ;;
++        esac
++    done
++    mkdir -p "$folder"
++    printf '# Written by CrownOS Settings, Date & Time.\n[Time]\nNTP=%s\n' "$*" >"$file.new"
++    mv -f "$file.new" "$file"
++fi
++
++systemctl restart systemd-timesyncd
+diff --git a/packaging/crownos-base/time/org.crownos.time.policy b/packaging/crownos-base/time/org.crownos.time.policy
+new file mode 100644
+index 0000000..f9417fc
+--- /dev/null
++++ b/packaging/crownos-base/time/org.crownos.time.policy
+@@ -0,0 +1,16 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
++ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
++<policyconfig>
++  <vendor>CrownOS</vendor>
++  <action id="org.crownos.time.servers">
++    <description>Change the time servers</description>
++    <message>Authentication is required to change the servers the clock is set from</message>
++    <defaults>
++      <allow_any>auth_admin</allow_any>
++      <allow_inactive>auth_admin</allow_inactive>
++      <allow_active>auth_admin_keep</allow_active>
++    </defaults>
++    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/crownos/crownos-time-servers</annotate>
++  </action>
++</policyconfig>

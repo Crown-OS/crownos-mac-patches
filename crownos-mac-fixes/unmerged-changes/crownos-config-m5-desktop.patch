@@ -1,0 +1,146 @@
+From ab8113d32d44df1eb4b8b3f2be4acd6bd0997ef8 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:13 +0530
+Subject: [PATCH] Add settings for the M5 desktop work
+
+- input.swap_ctrl_and_super: swap Control and Super (Command as Control).
+- compositor.fullscreen_desktop: full screen on a desktop of its own.
+- bar.clock_24_hour: 24-hour or 12-hour clock.
+- file_index.meaning_skips: folders left out of the search by meaning.
+- clipboard: keep 10 copies of at most 1 MiB by default.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/schema/bar.rs        |  2 ++
+ src/schema/clipboard.rs  |  7 ++++---
+ src/schema/compositor.rs |  4 ++++
+ src/schema/file_index.rs | 24 ++++++++++++++++++++++++
+ src/schema/input.rs      |  8 +++++++-
+ src/schema/mod.rs        |  2 ++
+ 6 files changed, 43 insertions(+), 4 deletions(-)
+ create mode 100644 src/schema/file_index.rs
+
+diff --git a/src/schema/bar.rs b/src/schema/bar.rs
+index e5eb893..e0dafcf 100644
+--- a/src/schema/bar.rs
++++ b/src/schema/bar.rs
+@@ -20,6 +20,8 @@ crate::section! {
+         /// Overrides `appearance.bar_height`.
+         pub height as Height: Option<u32> = None,
+         pub position as Position: BarPosition = BarPosition::Top,
++        /// The clock reads 24-hour time (`15:42`); off, 12-hour time (`3:42 PM`).
++        pub clock_24_hour as Clock24Hour: bool = true,
+         /// Detach the bar from the screen edge by `margin`.
+         pub floating as Floating: bool = false,
+         pub margin as Margin: u16 = 0,
+diff --git a/src/schema/clipboard.rs b/src/schema/clipboard.rs
+index caef3a9..dd2fb0e 100644
+--- a/src/schema/clipboard.rs
++++ b/src/schema/clipboard.rs
+@@ -8,12 +8,13 @@
+ crate::section! {
+     pub struct Clipboard in "clipboard", keys ClipboardKey {
+         /// How many past copies to remember. Zero keeps only the current one.
+-        pub history_size as HistorySize: u32 = 50,
++        pub history_size as HistorySize: u32 = 10,
+ 
+         /// The largest copy kept, in MiB, counting every format it was offered
+         /// in. Anything bigger still pastes while its app is running but is
+-        /// neither remembered nor kept alive after it exits.
+-        pub max_entry_mib as MaxEntryMib: u32 = 16,
++        /// neither remembered nor kept alive after it exits. Kept small, so a
++        /// large copy (a video, a big image) never makes the system slow.
++        pub max_entry_mib as MaxEntryMib: u32 = 1,
+ 
+         /// Also keep the primary selection (middle-click paste) alive after
+         /// its app exits. Off by default: it changes on every text highlight.
+diff --git a/src/schema/compositor.rs b/src/schema/compositor.rs
+index 065b101..5adc9e4 100644
+--- a/src/schema/compositor.rs
++++ b/src/schema/compositor.rs
+@@ -134,6 +134,10 @@ crate::section! {
+         /// Whether a workspace switch acts on the focused output or on all outputs.
+         pub workspace_scope as Scope: WorkspaceScope = WorkspaceScope::PerMonitor,
+         pub focus_follows_mouse as FocusFollowsMouse: bool = false,
++        /// On a floating workspace, a window that goes full screen moves to a new
++        /// desktop of its own just after the one it left, as on macOS. It comes back
++        /// when it leaves full screen, and the desktop goes away.
++        pub fullscreen_desktop as FullscreenDesktop: bool = false,
+         /// Kanshi-style configurations sometimes overlap outputs by a pixel on
+         /// purpose. The compositor's model cannot represent that, so it is
+         /// refused unless this says otherwise.
+diff --git a/src/schema/file_index.rs b/src/schema/file_index.rs
+new file mode 100644
+index 0000000..beefd6d
+--- /dev/null
++++ b/src/schema/file_index.rs
+@@ -0,0 +1,24 @@
++//! The file index of the home folder: which folders are left out of the search by meaning.
++//!
++//! The consumer is [crownos-file-indexd], which reads this file at startup.
++//!
++//! [crownos-file-indexd]: https://github.com/crown-os/crownos-file-index
++
++crate::section! {
++    pub struct FileIndex in "file_index", keys FileIndexKey {
++        /// Folders, relative to the home folder, whose files are found by name and
++        /// words but not by meaning: a large source tree that is not the person's
++        /// own work (`linux`) would cost hours to read and crowd the results.
++        pub meaning_skips as MeaningSkips: Vec<String> = Vec::new(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nothing_is_left_out_by_default() {
++        assert!(FileIndex::default().meaning_skips.is_empty());
++    }
++}
+diff --git a/src/schema/input.rs b/src/schema/input.rs
+index e112fd3..9f5c353 100644
+--- a/src/schema/input.rs
++++ b/src/schema/input.rs
+@@ -52,7 +52,12 @@ crate::section! {
+         pub keyboard_repeat_rate as KeyboardRepeatRate:u16 = 200,
+ 
+         /// Swap the Caps Lock and Escape keys.
+-        pub swap_caps_and_esc as SwapCapsAndEsc: bool = true
++        pub swap_caps_and_esc as SwapCapsAndEsc: bool = true,
++
++        /// Swap the Control and Super keys on both sides, so that the ⌘ Command key of
++        /// an Apple keyboard does what Control does (⌘C copies) and Control does what
++        /// Super does (the desktop's own shortcuts).
++        pub swap_ctrl_and_super as SwapCtrlAndSuper: bool = false
+     }
+ }
+ 
+@@ -99,5 +104,6 @@ mod tests {
+             .expect("parse partial input section");
+ 
+         assert!(input.swap_caps_and_esc);
++        assert!(!input.swap_ctrl_and_super);
+     }
+ }
+diff --git a/src/schema/mod.rs b/src/schema/mod.rs
+index 4236549..6803400 100644
+--- a/src/schema/mod.rs
++++ b/src/schema/mod.rs
+@@ -47,6 +47,7 @@ pub mod clipboard;
+ pub mod compositor;
+ pub mod context_access;
+ pub mod display;
++pub mod file_index;
+ pub mod files;
+ pub mod glass;
+ pub mod input;
+@@ -83,6 +84,7 @@ pub use context_access::{
+     LauncherFileError, LauncherMap, Scope, ScopeSet, USER_FLATPAK_ENGINE, allowed_scopes,
+ };
+ pub use display::{Display, DisplayKey};
++pub use file_index::{FileIndex, FileIndexKey};
+ pub use files::{Files, FilesKey, SortKey, TagColor, ViewMode};
+ pub use glass::{EdgeGlow, Glass, GlassKey};
+ pub use input::{Input, InputKey};

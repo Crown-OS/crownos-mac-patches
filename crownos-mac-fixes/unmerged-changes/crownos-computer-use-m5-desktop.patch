@@ -1,0 +1,185 @@
+From 39283ca58bf8db95ceb7791df12297b031491809 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:28 +0530
+Subject: [PATCH] Keep the worker alive on EAGAIN, read screenshots from the
+ start
+
+- Treat WouldBlock on flush and read as no data yet, not a lost
+  connection.
+- Seek the memfd back to the start before reading a screenshot.
+- FUTURE.md: plan for a secret scrubber for screenshots.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ FUTURE.md                    | 96 ++++++++++++++++++++++++++++++++++++
+ crates/mcp/src/bridge.rs     |  5 +-
+ crates/windows/src/worker.rs | 21 ++++++--
+ 3 files changed, 118 insertions(+), 4 deletions(-)
+ create mode 100644 FUTURE.md
+
+diff --git a/FUTURE.md b/FUTURE.md
+new file mode 100644
+index 0000000..51e2451
+--- /dev/null
++++ b/FUTURE.md
+@@ -0,0 +1,96 @@
++# Possible future work
++
++## Secret scrubber for screenshots
++
++Status: idea, not started.
++
++### The problem
++
++The `screenshot` tool sends the pixels of a window to the agent as they are. A
++password field that shows its dots is safe, but these things are not:
++
++- A field with "show password" turned on.
++- An API key, token or private key on a web page, in a text editor or in a
++  terminal.
++- A recovery code, a credit card number or a one-time code.
++
++`snapshot` already hides secrets: it does not give the value of a `secure`
++element or of a field that `type_secret` typed into. `screenshot` must give
++the same protection.
++
++### What exists now
++
++- `Element::secure` (`crates/elements/src/element.rs`) marks a password field.
++  All three sources set it:
++  - AT-SPI: the `password_text` role (`crates/sources/src/atspi.rs`).
++  - Chrome over CDP: `<input type="password">` (`crates/sources/src/cdp/tree.rs`).
++  - crownui apps: the `secure` state (`crates/sources/src/crownui.rs`).
++- `Element::bounds` is in the window's **logical** coordinates. A screenshot
++  is in **device** pixels, so multiply the bounds by the output scale.
++- `TypedFields::picture_access` (`crates/daemon/src/typed_fields.rs`) already
++  refuses a screenshot of a window that a secret was typed into. That is
++  correct but blunt: the agent loses the whole window.
++- `Source::Ocr` is in the element model, but no OCR source exists.
++- `Daemon::screenshot` (`crates/daemon/src/daemon.rs`) gets a `Picture`
++  (packed RGBA) from the compositor, or a PNG from the browser, and then
++  writes the PNG. This is the place to scrub, before the PNG is made.
++
++### Proposed design, in layers
++
++Do the layers in this order. Each layer adds protection, and layer 1 alone
++covers most cases at almost no cost.
++
++1. **Blur from the element tree (about 0 ms extra).**
++   - Get the elements of the window with `elements_of`. `snapshot` uses the
++     same call, and it is already fast.
++   - Blur each element that is `secure`, and each field that `type_secret`
++     filled.
++   - Also blur each element whose `name` or `value` matches a secret pattern
++     (see the pattern list below).
++   - Pixelate or fill the rectangle. Do not use a light blur, because a light
++     blur can be reversed for short text.
++   - Then `picture_access` can allow the screenshot with the field blurred,
++     and does not have to refuse the whole window.
++
++2. **OCR for windows that have no accessibility tree (about 50–300 ms).**
++   - Terminals (kitty), games and some Electron apps give no text. For these,
++     run OCR on the picture, match the secret patterns on the recognized
++     lines, and blur the boxes of the matches.
++   - Candidate: the `ocrs` crate. It is pure Rust, uses small models (about
++     10 MB) and runs on the CPU.
++   - Run it only when the window has no element tree, or when a setting says
++     so. A screenshot happens only when the agent asks for one, not on every
++     frame, so this cost does not make the desktop slow.
++   - Load the model once and keep it in the daemon. Do not load it for each
++     screenshot.
++
++3. **A small local model: not recommended.**
++   - Secrets have a known shape, so patterns find them more reliably than a
++     model does. A model also needs OCR first, so it adds cost to layer 2 and
++     gives little more.
++   - Consider a model only to find text that is "personal" (addresses, names),
++     which is not part of this task.
++
++### Secret patterns (first list)
++
++- Private key blocks: `-----BEGIN ... PRIVATE KEY-----`.
++- Known key prefixes: `sk-`, `sk-ant-`, `ghp_`, `gho_`, `github_pat_`,
++  `glpat-`, `xoxb-`, `xoxp-`, `AKIA` (AWS access key), `AIza` (Google API key).
++- JSON Web Tokens: three base64url parts with dots between them, starting
++  `eyJ`.
++- `password=`, `passwd:`, `secret:`, `token:`, `api_key=` followed by a value.
++- Credit card numbers that pass the Luhn check.
++- Long random strings: 32 or more characters of base64 or hex with high
++  entropy. This one can mark harmless text, so use it only together with a
++  keyword nearby, or put it behind a setting.
++
++### Tests to write
++
++- A `secure` element in a picture is pixelated at the correct scaled
++  rectangle, and the rest of the picture does not change.
++- Each pattern above is found. Normal text ("the secret garden", a git commit
++  hash) is not found.
++- A screenshot of a window with a typed secret succeeds, and the field is
++  blurred. Today the screenshot is refused.
++- OCR layer: a picture of a terminal that shows `ghp_...` gives a blurred box
++  at that line.
+diff --git a/crates/mcp/src/bridge.rs b/crates/mcp/src/bridge.rs
+index 9958707..3cc8566 100644
+--- a/crates/mcp/src/bridge.rs
++++ b/crates/mcp/src/bridge.rs
+@@ -1,5 +1,5 @@
+ use std::fs::File;
+-use std::io::Read as _;
++use std::io::{Read as _, Seek as _, SeekFrom};
+ 
+ use crownos_computer_use_protocol::computer_use::{self as proto};
+ use crownos_computer_use_protocol::{ActOutcome, Screenshot, WindowInfo};
+@@ -141,6 +141,9 @@ impl Bridge {
+             .await
+             .call::<proto::screenshot>(&proto::screenshot { window }, vec![sink])
+             .await?;
++        // The daemon wrote through a shared file description, so the offset is at the end.
++        file.seek(SeekFrom::Start(0))
++            .map_err(crownos_ipc::Error::Io)?;
+         let mut png = Vec::with_capacity(usize::try_from(info.png_bytes).unwrap_or_default());
+         file.read_to_end(&mut png).map_err(crownos_ipc::Error::Io)?;
+         Ok((info, png))
+diff --git a/crates/windows/src/worker.rs b/crates/windows/src/worker.rs
+index df1fbc0..69141df 100644
+--- a/crates/windows/src/worker.rs
++++ b/crates/windows/src/worker.rs
+@@ -123,9 +123,9 @@ fn wait<S: WorkerState>(
+     state: &mut S,
+     wake: &OwnedFd,
+ ) -> Result<(), WaylandError> {
+-    queue.flush()?;
++    tolerate_would_block(queue.flush())?;
+     queue.dispatch_pending(state)?;
+-    queue.flush()?;
++    tolerate_would_block(queue.flush())?;
+     let Some(guard) = queue.prepare_read() else {
+         return Ok(());
+     };
+@@ -146,10 +146,25 @@ fn wait<S: WorkerState>(
+         let _ = rustix::io::read(wake, &mut [0_u8; 8]);
+     }
+     if wayland_ready {
+-        guard.read()?;
++        tolerate_would_block(guard.read().map(|_| ()))?;
+     } else {
+         drop(guard);
+     }
+     queue.dispatch_pending(state)?;
+     Ok(())
+ }
++
++/// A full socket on flush, or a wakeup with no complete message on read, is
++/// not a lost connection: the next poll round continues.
++fn tolerate_would_block(
++    result: Result<(), wayland_client::backend::WaylandError>,
++) -> Result<(), WaylandError> {
++    match result {
++        Err(wayland_client::backend::WaylandError::Io(err))
++            if err.kind() == std::io::ErrorKind::WouldBlock =>
++        {
++            Ok(())
++        }
++        other => Ok(other?),
++    }
++}

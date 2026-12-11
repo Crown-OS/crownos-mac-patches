@@ -1,0 +1,1405 @@
+From dcecdbfe92bdb442e427aedae6095a3194a142cc Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:17 +0530
+Subject: [PATCH] Add Keyboard, Date & Time and Default Apps pages
+
+- Keyboard: swap Command and Control, swap Caps Lock and Escape, a map of
+  what each modifier key does and of common shortcuts.
+- Date & Time: time zone, 24-hour time, automatic time and time server
+  (through the crownos-time-servers helper).
+- Default Apps: the text editor and the viewer for pictures, PDFs and
+  media, set for every matching MIME type with xdg-mime.
+- Display: full screen on its own desktop.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ Cargo.lock                      |  76 +++++++-
+ Cargo.toml                      |   1 +
+ src/config.rs                   |   3 +-
+ src/net/date_time.rs            | 211 ++++++++++++++++++++++
+ src/net/default_apps.rs         | 302 ++++++++++++++++++++++++++++++++
+ src/net/mod.rs                  |   2 +
+ src/pages/date_time.rs          | 148 ++++++++++++++++
+ src/pages/default_apps.rs       |  75 ++++++++
+ src/pages/display/mod.rs        |   3 +
+ src/pages/display/workspaces.rs |  28 ++-
+ src/pages/input.rs              |  13 +-
+ src/pages/keyboard/mapping.rs   | 115 ++++++++++++
+ src/pages/keyboard/mod.rs       | 165 +++++++++++++++++
+ src/pages/mod.rs                |   6 +
+ 14 files changed, 1123 insertions(+), 25 deletions(-)
+ create mode 100644 src/net/date_time.rs
+ create mode 100644 src/net/default_apps.rs
+ create mode 100644 src/pages/date_time.rs
+ create mode 100644 src/pages/default_apps.rs
+ create mode 100644 src/pages/keyboard/mapping.rs
+ create mode 100644 src/pages/keyboard/mod.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 5a5cfa4..06a316d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -813,6 +813,7 @@ dependencies = [
+  "futures-util",
+  "image",
+  "impeller",
++ "jiff",
+  "lockscreen",
+  "nmrs",
+  "pulldown-cmark",
+@@ -1030,7 +1031,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+ dependencies = [
+  "libc",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -1588,6 +1589,58 @@ version = "1.0.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+ 
++[[package]]
++name = "jiff"
++version = "0.2.46"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
++dependencies = [
++ "jiff-core",
++ "jiff-static",
++ "jiff-tzdb-platform",
++ "log",
++ "portable-atomic",
++ "portable-atomic-util",
++ "serde_core",
++ "windows-link 0.2.1",
++]
++
++[[package]]
++name = "jiff-core"
++version = "0.1.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
++dependencies = [
++ "log",
++]
++
++[[package]]
++name = "jiff-static"
++version = "0.2.46"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
++dependencies = [
++ "jiff-core",
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
++[[package]]
++name = "jiff-tzdb"
++version = "0.1.10"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
++
++[[package]]
++name = "jiff-tzdb-platform"
++version = "0.1.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
++dependencies = [
++ "jiff-tzdb",
++]
++
+ [[package]]
+ name = "js-sys"
+ version = "0.3.103"
+@@ -2115,6 +2168,21 @@ dependencies = [
+  "arrayvec",
+ ]
+ 
++[[package]]
++name = "portable-atomic"
++version = "1.15.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
++
++[[package]]
++name = "portable-atomic-util"
++version = "0.2.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
++dependencies = [
++ "portable-atomic",
++]
++
+ [[package]]
+ name = "postcard"
+ version = "1.1.3"
+@@ -2458,7 +2526,7 @@ dependencies = [
+  "errno",
+  "libc",
+  "linux-raw-sys",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -2919,7 +2987,7 @@ dependencies = [
+  "getrandom 0.4.3",
+  "once_cell",
+  "rustix",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -3658,7 +3726,7 @@ version = "0.1.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+ dependencies = [
+- "windows-sys 0.48.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 2447780..1523ff6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -56,6 +56,7 @@ crownpositor-control = { path = "../crownpositor/control" }
+ depthcut = { path = "../crownpositor/depthcut" }
+ # Only to ask `lockscreen` when the preview's clock next reads differently;
+ # already in the graph through it.
++jiff = "0.2"
+ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+ # `nmrs` exposes NetworkManager's change signals as a `futures` Stream, so this
+ # is here purely for `StreamExt::next` in the Wi-Fi worker's select loop.
+diff --git a/src/config.rs b/src/config.rs
+index 912a06c..e77bc6b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -23,7 +23,7 @@ use std::fmt::Debug;
+ use crownconfig::{SectionWatch, watch_section};
+ use crownos_config::Key;
+ use crownos_config::schema::{
+-    Agents, AppActions, Appearance, Bluetooth, Compositor, ContextAccess, Display, Glass, Input,
++    Agents, AppActions, Appearance, Bar, Bluetooth, Compositor, ContextAccess, Display, Glass, Input,
+     Keybinds, Lock, Notifications, Power, Screenshot, Sound, Theme, VisualContext, Voice, Wifi,
+ };
+ use crownui::prelude::{Cx, Runtime, Signal};
+@@ -202,6 +202,7 @@ sections! {
+     notifications: Notifications,
+     power: Power,
+     lock: Lock,
++    bar: Bar,
+     theme: Theme,
+     screenshot: Screenshot,
+     compositor: Compositor,
+diff --git a/src/net/date_time.rs b/src/net/date_time.rs
+new file mode 100644
+index 0000000..74337ac
+--- /dev/null
++++ b/src/net/date_time.rs
+@@ -0,0 +1,211 @@
++//! The clock: its time zone, whether it sets itself from the internet, and the servers it asks.
++//! The time zone and the automatic switch go through `timedatectl`, which asks for the admin
++//! password through polkit; the servers go through the `crownos-time-servers` helper.
++
++use std::process::Command;
++
++use anyhow::{Context, Result, anyhow};
++use jiff::{Zoned, tz};
++
++use crate::util::pkexec::{AdminAction, run_as_admin};
++
++/// Run through `pkexec`; its polkit action is `org.crownos.time.servers`.
++const SERVERS_HELPER: &str = "/usr/lib/crownos/crownos-time-servers";
++/// What the helper writes; with no such file, timesyncd asks the distribution's servers.
++const SERVERS_FILE: &str = "/etc/systemd/timesyncd.conf.d/50-crownos.conf";
++const AUTOMATIC: &str = "automatic";
++
++/// A choice of servers to set the clock from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TimeServers {
++    pub label: &'static str,
++    /// No hosts: the distribution's own servers.
++    pub hosts: &'static [&'static str],
++}
++
++pub const TIME_SERVERS: &[TimeServers] = &[
++    TimeServers {
++        label: "Automatic (Arch Linux pool)",
++        hosts: &[],
++    },
++    TimeServers {
++        label: "Cloudflare",
++        hosts: &["time.cloudflare.com"],
++    },
++    TimeServers {
++        label: "Google",
++        hosts: &["time.google.com"],
++    },
++    TimeServers {
++        label: "Apple",
++        hosts: &["time.apple.com"],
++    },
++    TimeServers {
++        label: "NTP Pool, India",
++        hosts: &["0.in.pool.ntp.org", "1.in.pool.ntp.org"],
++    },
++    TimeServers {
++        label: "NTP Pool, worldwide",
++        hosts: &["pool.ntp.org"],
++    },
++];
++
++/// The clock as the system reports it.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct ClockState {
++    pub zone: String,
++    pub automatic: bool,
++    pub synced: bool,
++    /// The server timesyncd talks to now.
++    pub server: Option<String>,
++    /// The hosts the helper set; empty for the distribution's servers.
++    pub configured: Vec<String>,
++}
++
++impl ClockState {
++    pub fn read() -> Self {
++        let shown = command_output("timedatectl", &["show", "-p", "Timezone", "-p", "NTP", "-p", "NTPSynchronized"]);
++        let value = |key: &str| {
++            shown
++                .lines()
++                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
++                .unwrap_or_default()
++                .to_owned()
++        };
++        let server = command_output("timedatectl", &["show-timesync", "-p", "ServerName", "--value"]);
++        Self {
++            zone: value("Timezone"),
++            automatic: value("NTP") == "yes",
++            synced: value("NTPSynchronized") == "yes",
++            server: Some(server.trim().to_owned()).filter(|server| !server.is_empty()),
++            configured: configured_hosts(&std::fs::read_to_string(SERVERS_FILE).unwrap_or_default()),
++        }
++    }
++
++    /// The entry of [`TIME_SERVERS`] that is in use, if the hosts are one of them.
++    pub fn time_servers(&self) -> Option<usize> {
++        TIME_SERVERS.iter().position(|servers| {
++            servers.hosts.len() == self.configured.len()
++                && servers.hosts.iter().zip(&self.configured).all(|(a, b)| a == b)
++        })
++    }
++
++    /// `Synced with time.cloudflare.com`, or why not.
++    pub fn status(&self) -> String {
++        match (self.automatic, self.synced, &self.server) {
++            (false, ..) => "The clock is set by hand".to_owned(),
++            (true, true, Some(server)) => format!("Synced with {server}"),
++            (true, true, None) => "Synced".to_owned(),
++            (true, false, _) => "Not synced yet: is the internet connected?".to_owned(),
++        }
++    }
++}
++
++/// Every time zone the system knows, by name, with its label: `Asia/Kolkata (UTC+05:30)`.
++pub fn time_zones() -> Vec<(String, String)> {
++    let now = Zoned::now();
++    let mut zones: Vec<(String, String)> = tz::db()
++        .available()
++        .map(|name| name.as_str().to_owned())
++        .filter(|name| name.contains('/') || name == "UTC")
++        .filter(|name| !name.starts_with("Etc/") && !name.starts_with("posix/") && !name.starts_with("right/"))
++        .filter_map(|name| {
++            let zone = tz::db().get(&name).ok()?;
++            let offset = now.with_time_zone(zone).offset();
++            let label = format!("{} ({})", name.replace('_', " "), describe_offset(offset.seconds()));
++            Some((name, label))
++        })
++        .collect();
++    zones.sort();
++    zones
++}
++
++pub fn set_time_zone(name: &str) -> Result<()> {
++    run("timedatectl", &["set-timezone", name])
++}
++
++pub fn set_automatic(on: bool) -> Result<()> {
++    run("timedatectl", &["set-ntp", if on { "true" } else { "false" }])
++}
++
++pub fn set_time_servers(servers: TimeServers) -> Result<AdminAction> {
++    let arguments: Vec<&str> = if servers.hosts.is_empty() {
++        vec![AUTOMATIC]
++    } else {
++        servers.hosts.to_vec()
++    };
++    run_as_admin(SERVERS_HELPER, &arguments)
++}
++
++/// `UTC+05:30`, `UTC−08:00`, `UTC`.
++fn describe_offset(seconds: i32) -> String {
++    if seconds == 0 {
++        return "UTC".to_owned();
++    }
++    let sign = if seconds < 0 { '−' } else { '+' };
++    let minutes = seconds.abs() / 60;
++    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
++}
++
++/// The hosts on the `NTP=` line of the helper's file.
++fn configured_hosts(file: &str) -> Vec<String> {
++    file.lines()
++        .find_map(|line| line.trim().strip_prefix("NTP="))
++        .map(|hosts| hosts.split_whitespace().map(str::to_owned).collect())
++        .unwrap_or_default()
++}
++
++fn command_output(program: &str, arguments: &[&str]) -> String {
++    Command::new(program)
++        .args(arguments)
++        .output()
++        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
++        .unwrap_or_default()
++}
++
++fn run(program: &str, arguments: &[&str]) -> Result<()> {
++    let output = Command::new(program)
++        .args(arguments)
++        .output()
++        .with_context(|| format!("couldn't run {program}"))?;
++    if output.status.success() {
++        return Ok(());
++    }
++    let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
++    Err(anyhow!(if reason.is_empty() { format!("{program} failed") } else { reason }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn offsets_read_like_a_clock() {
++        assert_eq!(describe_offset(19_800), "UTC+05:30");
++        assert_eq!(describe_offset(-28_800), "UTC−08:00");
++        assert_eq!(describe_offset(0), "UTC");
++    }
++
++    #[test]
++    fn the_configured_servers_pick_their_entry() {
++        let state = |hosts: &str| ClockState {
++            configured: configured_hosts(hosts),
++            ..ClockState::default()
++        };
++        assert_eq!(state("").time_servers(), Some(0));
++        assert_eq!(state("[Time]\nNTP=time.cloudflare.com\n").time_servers(), Some(1));
++        assert_eq!(state("NTP=my.own.server\n").time_servers(), None);
++    }
++
++    #[test]
++    fn the_status_says_where_the_time_comes_from() {
++        let synced = ClockState {
++            automatic: true,
++            synced: true,
++            server: Some("time.google.com".to_owned()),
++            ..ClockState::default()
++        };
++        assert_eq!(synced.status(), "Synced with time.google.com");
++        assert_eq!(ClockState::default().status(), "The clock is set by hand");
++    }
++}
+diff --git a/src/net/default_apps.rs b/src/net/default_apps.rs
+new file mode 100644
+index 0000000..b3cb287
+--- /dev/null
++++ b/src/net/default_apps.rs
+@@ -0,0 +1,302 @@
++//! The default apps for kinds of files: the apps that can open a kind, the one the system opens
++//! it with now, and changing it. The choice is the freedesktop one, written by `xdg-mime` to
++//! `~/.config/mimeapps.list`, so the launcher, Files and every other app follow it.
++
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    io,
++    path::{Path, PathBuf},
++    process::Command,
++};
++
++/// The list of every type the system knows, from shared-mime-info.
++const MIME_TYPES: &str = "/usr/share/mime/types";
++/// `child parent` pairs: the types that are a kind of another, such as a shell script being a
++/// kind of plain text.
++const MIME_SUBCLASSES: &str = "/usr/share/mime/subclasses";
++/// `alias type` pairs: other names of a type, such as `text/x-c` for `text/x-csrc`.
++const MIME_ALIASES: &str = "/usr/share/mime/aliases";
++const PLAIN_TEXT: &str = "text/plain";
++/// Text types under `application/` that an editor opens, in case the list does not mark them.
++const TEXT_APPLICATION_TYPES: &[&str] = &[
++    "application/json",
++    "application/toml",
++    "application/x-yaml",
++    "application/yaml",
++    "application/xml",
++    "application/javascript",
++    "application/x-shellscript",
++    "application/x-desktop",
++    "application/sql",
++    "application/x-perl",
++    "application/x-php",
++    "application/x-ruby",
++];
++/// Names that libmagic (`file`) gives text, which `xdg-open` asks about, where shared-mime-info
++/// has no such name.
++const MAGIC_TEXT_TYPES: &[&str] = &[
++    "text/x-asm",
++    "text/x-awk",
++    "text/x-c",
++    "text/x-c++",
++    "text/x-clojure",
++    "text/x-diff",
++    "text/x-forth",
++    "text/x-fortran",
++    "text/x-java",
++    "text/x-lisp",
++    "text/x-lua",
++    "text/x-m4",
++    "text/x-makefile",
++    "text/x-msdos-batch",
++    "text/x-objective-c",
++    "text/x-pascal",
++    "text/x-perl",
++    "text/x-php",
++    "text/x-po",
++    "text/x-raku",
++    "text/x-ruby",
++    "text/x-script.python",
++    "text/x-shellscript",
++    "text/x-tcl",
++    "text/x-tex",
++    "text/x-texinfo",
++    "text/vnd.typst",
++];
++/// Text types a web browser opens better than an editor.
++const BROWSER_TYPES: &[&str] = &["text/html", "text/x-html"];
++const MEDIA_FAMILIES: &[&str] = &["image/", "video/", "audio/"];
++const PDF: &str = "application/pdf";
++
++/// A kind of file that has one default app.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum FileKind {
++    /// Text and source code of every language.
++    Text,
++    /// Pictures, PDF documents, video and sound.
++    Media,
++}
++
++impl FileKind {
++    /// The type every app for this kind opens, which the current default is read from.
++    fn probe(self) -> &'static str {
++        match self {
++            Self::Text => PLAIN_TEXT,
++            Self::Media => "image/png",
++        }
++    }
++
++    /// Every type of this kind, from the shared-mime-info `known` list, its `subclasses` pairs
++    /// and its `aliases` pairs.
++    fn types(self, known: &str, subclasses: &str, aliases: &str) -> Vec<String> {
++        match self {
++            Self::Text => text_types(known, subclasses, aliases),
++            Self::Media => {
++                let is_media = |kind: &str| {
++                    kind == PDF || MEDIA_FAMILIES.iter().any(|family| kind.starts_with(family))
++                };
++                let other_names = mime_pairs(aliases)
++                    .into_iter()
++                    .filter(|(_, canonical)| is_media(canonical))
++                    .map(|(alias, _)| alias);
++                known
++                    .lines()
++                    .map(str::trim)
++                    .filter(|kind| is_media(kind))
++                    .chain(other_names)
++                    .map(str::to_owned)
++                    .collect()
++            }
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct App {
++    /// The desktop file name, such as `crownos-neovim.desktop`.
++    pub id: String,
++    pub name: String,
++}
++
++/// Every shown, windowed app that opens `kind`, by name. A desktop file in the user's folder
++/// hides the system one with the same name.
++pub fn apps_for(kind: FileKind) -> Vec<App> {
++    let mut found: BTreeMap<String, App> = BTreeMap::new();
++    for folder in application_folders().iter().rev() {
++        let Ok(entries) = std::fs::read_dir(folder) else {
++            continue;
++        };
++        for entry in entries.flatten() {
++            let path = entry.path();
++            let Some(id) = desktop_id(&path) else {
++                continue;
++            };
++            let name = std::fs::read_to_string(&path)
++                .ok()
++                .and_then(|text| app_opening(&text, kind.probe()));
++            match name {
++                Some(name) => {
++                    found.insert(id.clone(), App { id, name });
++                }
++                None => {
++                    found.remove(&id);
++                }
++            }
++        }
++    }
++    let mut apps: Vec<App> = found.into_values().collect();
++    apps.sort_by_key(|app| app.name.to_lowercase());
++    apps
++}
++
++/// The desktop file that opens `kind` now, if one is set.
++pub fn current_app(kind: FileKind) -> Option<String> {
++    let output = Command::new("xdg-mime")
++        .args(["query", "default", kind.probe()])
++        .output()
++        .ok()?;
++    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
++    (!id.is_empty()).then_some(id)
++}
++
++/// Makes `id` the app that opens every type of `kind`.
++pub fn set_app(kind: FileKind, id: &str) -> io::Result<()> {
++    let known = std::fs::read_to_string(MIME_TYPES).unwrap_or_default();
++    let subclasses = std::fs::read_to_string(MIME_SUBCLASSES).unwrap_or_default();
++    let aliases = std::fs::read_to_string(MIME_ALIASES).unwrap_or_default();
++    let status = Command::new("xdg-mime")
++        .args(["default", id])
++        .args(kind.types(&known, &subclasses, &aliases))
++        .status()?;
++    if status.success() {
++        Ok(())
++    } else {
++        Err(io::Error::other(format!("xdg-mime failed: {status}")))
++    }
++}
++
++fn application_folders() -> Vec<PathBuf> {
++    let data_home = std::env::var_os("XDG_DATA_HOME")
++        .map(PathBuf::from)
++        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
++    data_home
++        .into_iter()
++        .chain(std::iter::once(PathBuf::from("/usr/share")))
++        .map(|data| data.join("applications"))
++        .collect()
++}
++
++fn desktop_id(path: &Path) -> Option<String> {
++    let name = path.file_name()?.to_str()?;
++    name.ends_with(".desktop").then(|| name.to_owned())
++}
++
++/// The name of the app a desktop file describes, when it is a shown, windowed app that opens
++/// `mime_type`.
++fn app_opening(desktop_file: &str, mime_type: &str) -> Option<String> {
++    let mut values = BTreeMap::new();
++    let mut in_entry = false;
++    for line in desktop_file.lines() {
++        if line.starts_with('[') {
++            in_entry = line.trim() == "[Desktop Entry]";
++            continue;
++        }
++        if let Some((key, value)) = line.split_once('=').filter(|_| in_entry) {
++            values.entry(key.trim()).or_insert(value.trim());
++        }
++    }
++    let is = |key: &str| values.get(key).is_some_and(|value| *value == "true");
++    let opens = values
++        .get("MimeType")
++        .is_some_and(|types| types.split(';').any(|kind| kind == mime_type));
++    let shown = values.get("Type") == Some(&"Application")
++        && !is("NoDisplay")
++        && !is("Hidden")
++        && !is("Terminal");
++    (shown && opens)
++        .then(|| values.get("Name").map(|name| (*name).to_owned()))
++        .flatten()
++}
++
++/// Every text type in `known`, but the web pages; every type that `subclasses` makes a kind of
++/// plain text, however many steps away (JSON, YAML, scripts); every other name `aliases` gives
++/// one of those; and the text names of libmagic and under `application/` that the list may not
++/// have. Pictures that are text inside (SVG) stay with the viewer.
++fn text_types(known: &str, subclasses: &str, aliases: &str) -> Vec<String> {
++    let pairs = mime_pairs(subclasses);
++    let mut types: BTreeSet<&str> = known
++        .lines()
++        .map(str::trim)
++        .filter(|kind| kind.starts_with("text/"))
++        .chain(TEXT_APPLICATION_TYPES.iter().copied())
++        .chain(MAGIC_TEXT_TYPES.iter().copied())
++        .chain(std::iter::once(PLAIN_TEXT))
++        .collect();
++    loop {
++        let before = types.len();
++        let children: Vec<&str> = pairs
++            .iter()
++            .filter(|(_, parent)| types.contains(parent))
++            .map(|(child, _)| *child)
++            .collect();
++        types.extend(children);
++        if types.len() == before {
++            break;
++        }
++    }
++    let other_names: Vec<&str> = mime_pairs(aliases)
++        .into_iter()
++        .filter(|(_, canonical)| types.contains(canonical))
++        .map(|(alias, _)| alias)
++        .collect();
++    types.extend(other_names);
++    types
++        .into_iter()
++        .filter(|kind| {
++            !BROWSER_TYPES.contains(kind)
++                && !MEDIA_FAMILIES.iter().any(|family| kind.starts_with(family))
++        })
++        .map(str::to_owned)
++        .collect()
++}
++
++/// The `first second` pairs of a shared-mime-info list file.
++fn mime_pairs(list: &str) -> Vec<(&str, &str)> {
++    list.lines()
++        .filter_map(|line| line.trim().split_once(' '))
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NEOVIM: &str = "[Desktop Entry]\nType=Application\nName=Neovim\nExec=neovim-window %F\nMimeType=text/plain;text/markdown;\n[Desktop Action new]\nName=Other\n";
++
++    #[test]
++    fn a_shown_windowed_app_that_opens_the_type_is_offered() {
++        assert_eq!(app_opening(NEOVIM, PLAIN_TEXT).as_deref(), Some("Neovim"));
++        assert_eq!(app_opening(NEOVIM, "image/png"), None);
++        let terminal = NEOVIM.replace("Exec=", "Terminal=true\nExec=");
++        assert_eq!(app_opening(&terminal, PLAIN_TEXT), None);
++        let hidden = NEOVIM.replace("Exec=", "NoDisplay=true\nExec=");
++        assert_eq!(app_opening(&hidden, PLAIN_TEXT), None);
++    }
++
++    #[test]
++    fn every_kind_of_text_goes_to_the_editor_and_pictures_to_the_viewer() {
++        let known = "text/plain\ntext/x-rust\ntext/html\nimage/png\napplication/pdf\nvideo/mp4\n";
++        let subclasses = "application/x-shellscript text/plain\napplication/x-perl application/x-shellscript\nimage/svg+xml application/xml\n";
++        let aliases = "text/x-c text/x-csrc\nimage/jpg image/jpeg\n";
++        let known = &format!("{known}text/x-csrc\n");
++        let text = FileKind::Text.types(known, subclasses, aliases);
++        assert!(text.contains(&"text/x-c".to_owned()), "another name of a text type");
++        assert!(text.contains(&"text/x-c++".to_owned()), "a libmagic name");
++        assert!(text.contains(&"text/x-rust".to_owned()));
++        assert!(text.contains(&"application/x-perl".to_owned()), "a kind of a kind of text");
++        assert!(!text.contains(&"text/html".to_owned()));
++        assert!(!text.contains(&"image/svg+xml".to_owned()));
++        let media = FileKind::Media.types(known, subclasses, aliases);
++        assert_eq!(media, ["image/png", "application/pdf", "video/mp4", "image/jpg"]);
++    }
++}
+diff --git a/src/net/mod.rs b/src/net/mod.rs
+index 5be6dd1..81da0ad 100644
+--- a/src/net/mod.rs
++++ b/src/net/mod.rs
+@@ -38,6 +38,8 @@
+ 
+ pub mod audio;
+ pub mod crownlink;
++pub mod date_time;
++pub mod default_apps;
+ pub mod memory;
+ pub mod outputs;
+ pub mod plugins;
+diff --git a/src/pages/date_time.rs b/src/pages/date_time.rs
+new file mode 100644
+index 0000000..0c89b29
+--- /dev/null
++++ b/src/pages/date_time.rs
+@@ -0,0 +1,148 @@
++//! The Date & Time page: the time zone, whether the clock sets itself from the internet, and
++//! which servers it asks. Each change asks for the admin password, runs off the UI thread, and
++//! the page then shows what the system reports, so a refused change snaps back.
++
++use crownui::kit::{icons, select, toggle};
++use crownui::prelude::{AnyView, Cx, Semantic, bind};
++
++use crownos_config::schema::{bar, lock};
++
++use crate::controls::switch_then;
++use crate::layout::{setting_row, setting_row_desc, settings_card_titled, settings_divider};
++use crate::net::date_time::{
++    self, ClockState, TIME_SERVERS, set_automatic, set_time_servers, set_time_zone,
++};
++use crate::pages::{PageDescriptor, page};
++use crate::state::Store;
++use crate::util::bridge::bridge;
++use crate::util::worker::mailbox;
++
++pub const PAGE: PageDescriptor = PageDescriptor {
++    title: "Date & Time",
++    slug: "date-time",
++    icon: icons::CLOCK,
++    keywords: &[
++        "time zone", "timezone", "clock", "date", "ntp", "time server", "sync", "automatic time",
++    ],
++    build,
++};
++
++/// The lock screen's clock, in each of the two ways of telling the time.
++const LOCK_24_HOUR: &str = "%H:%M";
++const LOCK_12_HOUR: &str = "%-I:%M";
++
++fn build(cx: &mut Cx, store: Store) -> AnyView {
++    let clock_24_hour = switch_then(cx, store, bar::Clock24Hour, move |runtime, on| {
++        let format = if on { LOCK_24_HOUR } else { LOCK_12_HOUR };
++        store.set(runtime, lock::TimeFormat, format.to_owned());
++    })
++    .label("24-hour time");
++    let state = cx.signal(ClockState::read());
++    let reported = mailbox(cx, move |cx, now: ClockState| state.set(cx, now));
++    let after = move |change: Box<dyn FnOnce() + Send>| {
++        let reported = reported.clone();
++        std::thread::spawn(move || {
++            change();
++            let _ = reported.send(ClockState::read());
++        });
++    };
++
++    let zones = date_time::time_zones();
++    let zone_names: Vec<String> = zones.iter().map(|(name, _)| name.clone()).collect();
++    let zone_labels = cx.signal(zones.into_iter().map(|(_, label)| label).collect::<Vec<_>>());
++    let shown_names = zone_names.clone();
++    let zone_after = after.clone();
++    let zone = bridge(
++        cx,
++        move |runtime| {
++            state.with(runtime, |state| {
++                shown_names.iter().position(|name| *name == state.zone)
++            })
++        },
++        move |_, index: Option<usize>| {
++            if let Some(name) = index.and_then(|index| zone_names.get(index)).cloned() {
++                zone_after(Box::new(move || {
++                    if let Err(error) = set_time_zone(&name) {
++                        eprintln!("crownsettings: the time zone did not change: {error:#}");
++                    }
++                }));
++            }
++        },
++    );
++
++    let automatic_after = after.clone();
++    let automatic = bridge(
++        cx,
++        move |runtime| state.with(runtime, |state| state.automatic),
++        move |_, on: bool| {
++            automatic_after(Box::new(move || {
++                if let Err(error) = set_automatic(on) {
++                    eprintln!("crownsettings: automatic time did not change: {error:#}");
++                }
++            }));
++        },
++    );
++
++    let server_labels = cx.signal(
++        TIME_SERVERS
++            .iter()
++            .map(|servers| servers.label.to_owned())
++            .collect::<Vec<_>>(),
++    );
++    let servers = bridge(
++        cx,
++        move |runtime| state.with(runtime, ClockState::time_servers),
++        move |_, index: Option<usize>| {
++            if let Some(&chosen) = index.and_then(|index| TIME_SERVERS.get(index)) {
++                after(Box::new(move || {
++                    if let Err(error) = set_time_servers(chosen) {
++                        eprintln!("crownsettings: the time servers did not change: {error:#}");
++                    }
++                }));
++            }
++        },
++    );
++
++    page(
++        &PAGE,
++        (
++            settings_card_titled(
++                "Time zone",
++                (
++                    setting_row("Time zone", select(zone_labels, zone).label("Time zone")),
++                    settings_divider(),
++                    setting_row_desc(
++                        "24-hour time",
++                        bind(move |runtime| {
++                            if store.get(runtime, bar::Clock24Hour) {
++                                "The clock reads 15:42".to_owned()
++                            } else {
++                                "The clock reads 3:42 PM".to_owned()
++                            }
++                        }),
++                        clock_24_hour,
++                    ),
++                ),
++            ),
++            settings_card_titled(
++                "Internet time",
++                (
++                    setting_row_desc(
++                        "Set time automatically",
++                        bind(move |runtime| state.with(runtime, ClockState::status)),
++                        toggle(automatic).label("Set time automatically"),
++                    ),
++                    settings_divider(),
++                    setting_row(
++                        "Time server",
++                        select(server_labels, servers)
++                            .label("Time server")
++                            .disabled(bind(move |runtime| {
++                                !state.with(runtime, |state| state.automatic)
++                            })),
++                    ),
++                ),
++            ),
++        ),
++    )
++}
+diff --git a/src/pages/default_apps.rs b/src/pages/default_apps.rs
+new file mode 100644
+index 0000000..511b3b8
+--- /dev/null
++++ b/src/pages/default_apps.rs
+@@ -0,0 +1,75 @@
++//! The Default Apps page: which app opens text and code, and which opens pictures, PDF
++//! documents, video and sound. The launcher, Files and other apps open files with these.
++
++use crownui::kit::{SelectKind, icons, select};
++use crownui::prelude::{AnyView, Cx, Element, Semantic};
++
++use crate::layout::{setting_row_desc, settings_card, settings_divider};
++use crate::net::default_apps::{self, FileKind};
++use crate::pages::{PageDescriptor, page};
++use crate::state::Store;
++use crate::util::bridge::bridge;
++use crate::util::worker::mailbox;
++
++pub const PAGE: PageDescriptor = PageDescriptor {
++    title: "Default Apps",
++    slug: "default-apps",
++    icon: icons::APP_WINDOW,
++    keywords: &[
++        "text editor", "editor", "neovim", "code", "open with", "viewer", "pdf", "images",
++        "preview", "file types",
++    ],
++    build,
++};
++
++fn build(cx: &mut Cx, _store: Store) -> AnyView {
++    page(
++        &PAGE,
++        (settings_card((
++            setting_row_desc(
++                "Text editor",
++                "Opens text and source code: .txt, .md, .rs, .c, .py, .json and every other text file",
++                app_choice(cx, FileKind::Text).label("Text editor"),
++            ),
++            settings_divider(),
++            setting_row_desc(
++                "Images, PDFs and media",
++                "Opens pictures, PDF documents, video and sound",
++                app_choice(cx, FileKind::Media).label("Images, PDFs and media"),
++            ),
++        )),),
++    )
++}
++
++/// A select over the apps that open `kind`, showing the one that does now. Writing the choice
++/// runs `xdg-mime` for each type, so it runs off the UI thread; the select then shows what the
++/// system reports, and snaps back if the change did not take.
++fn app_choice(cx: &mut Cx, kind: FileKind) -> Element<SelectKind> {
++    let apps = default_apps::apps_for(kind);
++    let ids: Vec<String> = apps.iter().map(|app| app.id.clone()).collect();
++    let labels = cx.signal(apps.into_iter().map(|app| app.name).collect::<Vec<_>>());
++    let current = cx.signal(default_apps::current_app(kind));
++    let reported = mailbox(cx, move |cx, now: Option<String>| current.set(cx, now));
++    let shown_ids = ids.clone();
++    let selected = bridge(
++        cx,
++        move |runtime| {
++            current.with(runtime, |current| {
++                current
++                    .as_ref()
++                    .and_then(|current| shown_ids.iter().position(|id| id == current))
++            })
++        },
++        move |_, index: Option<usize>| {
++            let Some(id) = index.and_then(|index| ids.get(index)).cloned() else {
++                return;
++            };
++            let reported = reported.clone();
++            std::thread::spawn(move || {
++                let _ = default_apps::set_app(kind, &id);
++                let _ = reported.send(default_apps::current_app(kind));
++            });
++        },
++    );
++    select(labels, selected)
++}
+diff --git a/src/pages/display/mod.rs b/src/pages/display/mod.rs
+index 0826687..5580671 100644
+--- a/src/pages/display/mod.rs
++++ b/src/pages/display/mod.rs
+@@ -41,6 +41,9 @@ pub const PAGE: PageDescriptor = PageDescriptor {
+         "primary monitor",
+         "arrangement",
+         "workspaces",
++        "full screen",
++        "spaces",
++        "desktops",
+         "hdr",
+     ],
+     build,
+diff --git a/src/pages/display/workspaces.rs b/src/pages/display/workspaces.rs
+index bd376ed..feb7065 100644
+--- a/src/pages/display/workspaces.rs
++++ b/src/pages/display/workspaces.rs
+@@ -1,11 +1,12 @@
+-//! Whether a workspace switch moves every monitor or only the focused one.
+-//! This is the only place the scope is switched.
++//! Whether a workspace switch moves every monitor or only the focused one, and
++//! whether a full-screen window gets a desktop of its own. This is the only place
++//! the scope is switched.
+ 
+ use crownos_config::schema::{WorkspaceScope, compositor};
+ use crownui::prelude::{Cx, Semantic, View};
+ 
+-use crate::controls::{Options, choice};
+-use crate::layout::{setting_row_desc, settings_card_titled};
++use crate::controls::{Options, choice, switch};
++use crate::layout::{setting_row_desc, settings_card_titled, settings_divider};
+ use crate::state::Store;
+ 
+ static SCOPES: Options<WorkspaceScope> = Options::new(&[
+@@ -16,10 +17,19 @@ static SCOPES: Options<WorkspaceScope> = Options::new(&[
+ pub fn card(cx: &mut Cx, store: Store) -> impl View + use<> {
+     settings_card_titled(
+         "Workspaces",
+-        (setting_row_desc(
+-            "Workspaces",
+-            "What a workspace switch changes",
+-            choice(cx, store, compositor::Scope, &SCOPES).label("Workspaces"),
+-        ),),
++        (
++            setting_row_desc(
++                "Workspaces",
++                "What a workspace switch changes",
++                choice(cx, store, compositor::Scope, &SCOPES).label("Workspaces"),
++            ),
++            settings_divider(),
++            setting_row_desc(
++                "Full screen on its own desktop",
++                "On a floating desktop, a window that goes full screen moves to a new desktop next to it, as on a Mac, and comes back when it leaves full screen",
++                switch(cx, store, compositor::FullscreenDesktop)
++                    .label("Full screen on its own desktop"),
++            ),
++        ),
+     )
+ }
+diff --git a/src/pages/input.rs b/src/pages/input.rs
+index 70d15c8..59e16e4 100644
+--- a/src/pages/input.rs
++++ b/src/pages/input.rs
+@@ -1,13 +1,12 @@
+ //! The Input page: everything that turns a person into text.
+ //!
+-//! Today that is dictation and the keyboard layout swap, each in its own card.
++//! Today that is dictation; the key swaps live on the Keyboard page.
+ //! It is filed as *Input* rather than as *Dictation* for the same reason
+ //! `input.ron` is — the page is the home for text entry generally.
+ //!
+ //! Everything on it writes straight to `input.ron`, and crowndictator follows
+ //! that file live: the toggle releases its keyboard grab, the shortcut re-arms
+ //! it, and the device is picked up at the start of the next recording.
+-//! crownpositor follows the same file live for the Caps Lock and Escape swap.
+ 
+ use crownos_config::schema::input;
+ use crownui::kit::{StatusOptions, Tone, icons, status};
+@@ -27,7 +26,7 @@ pub const PAGE: PageDescriptor = PageDescriptor {
+     title: "Input",
+     slug: "input",
+     icon: icons::MIC,
+-    keywords: &["dictation", "microphone", "keyboard", "caps lock", "escape"],
++    keywords: &["dictation", "microphone", "speech"],
+     build,
+ };
+ 
+@@ -112,14 +111,6 @@ fn build(cx: &mut Cx, store: Store) -> AnyView {
+                     ),
+                 ),
+             ),
+-            settings_card_titled(
+-                "Keyboard",
+-                setting_row_desc(
+-                    "Swap Caps Lock and Escape",
+-                    "Makes the Caps Lock key act as Escape and the Escape key act as Caps Lock",
+-                    switch(cx, store, input::SwapCapsAndEsc).label("Swap Caps Lock and Escape"),
+-                ),
+-            ),
+         ),
+     )
+ }
+diff --git a/src/pages/keyboard/mapping.rs b/src/pages/keyboard/mapping.rs
+new file mode 100644
+index 0000000..9dc5c57
+--- /dev/null
++++ b/src/pages/keyboard/mapping.rs
+@@ -0,0 +1,115 @@
++//! What each key on the keyboard does with the swaps that are on, and which keys to press for
++//! a shortcut that names keys by what they do.
++
++/// The swaps the Keyboard page turns on and off.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Swaps {
++    pub caps_and_escape: bool,
++    pub control_and_super: bool,
++}
++
++/// One key as printed on an Apple keyboard, and what it does now.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct KeyMapping {
++    pub printed: &'static str,
++    pub acts_as: &'static str,
++    pub changed: bool,
++}
++
++const CAPS_LOCK: &str = "Caps Lock";
++const ESCAPE: &str = "Esc";
++const CONTROL: &str = "⌃ Control";
++const OPTION: &str = "⌥ Option";
++const COMMAND: &str = "⌘ Command";
++const SUPER: &str = "Super";
++const ALT: &str = "Alt";
++const CONTROL_ACTION: &str = "Control";
++
++impl Swaps {
++    /// Every modifier key, in the order they sit on the keyboard.
++    pub fn mappings(self) -> [KeyMapping; 5] {
++        let swapped = |printed, plain, other, swap: bool| KeyMapping {
++            printed,
++            acts_as: if swap { other } else { plain },
++            changed: swap,
++        };
++        [
++            swapped(ESCAPE, "Escape", CAPS_LOCK, self.caps_and_escape),
++            swapped(CAPS_LOCK, CAPS_LOCK, "Escape", self.caps_and_escape),
++            swapped(CONTROL, CONTROL_ACTION, SUPER, self.control_and_super),
++            swapped(OPTION, ALT, ALT, false),
++            swapped(COMMAND, SUPER, CONTROL_ACTION, self.control_and_super),
++        ]
++    }
++
++    /// The printed key that does `action` (`Control` or `Super`) now: `⌘` for Control once the
++    /// swap is on.
++    pub fn key_for(self, action: Modifier) -> &'static str {
++        match (action, self.control_and_super) {
++            (Modifier::Control, false) | (Modifier::Super, true) => "⌃",
++            (Modifier::Control, true) | (Modifier::Super, false) => "⌘",
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Modifier {
++    Control,
++    Super,
++}
++
++/// A shortcut people know, in the keys that do it.
++pub struct Shortcut {
++    pub name: &'static str,
++    pub modifier: Modifier,
++    pub key: &'static str,
++}
++
++pub const SHORTCUTS: &[Shortcut] = &[
++    Shortcut {
++        name: "Copy and paste in apps",
++        modifier: Modifier::Control,
++        key: "C  ·  V",
++    },
++    Shortcut {
++        name: "Close a tab, new tab",
++        modifier: Modifier::Control,
++        key: "W  ·  T",
++    },
++    Shortcut {
++        name: "Open the launcher",
++        modifier: Modifier::Super,
++        key: "Space",
++    },
++    Shortcut {
++        name: "Show all apps",
++        modifier: Modifier::Super,
++        key: "A",
++    },
++];
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_control_swap_moves_control_to_command() {
++        let swaps = Swaps {
++            caps_and_escape: false,
++            control_and_super: true,
++        };
++        let command = swaps.mappings()[4];
++        assert_eq!((command.printed, command.acts_as), (COMMAND, CONTROL_ACTION));
++        assert!(command.changed);
++        assert_eq!(swaps.mappings()[2].acts_as, SUPER);
++        assert_eq!(swaps.key_for(Modifier::Control), "⌘");
++        assert_eq!(swaps.key_for(Modifier::Super), "⌃");
++    }
++
++    #[test]
++    fn without_swaps_every_key_does_what_it_says() {
++        let swaps = Swaps::default();
++        assert!(swaps.mappings().iter().all(|mapping| !mapping.changed));
++        assert_eq!(swaps.key_for(Modifier::Control), "⌃");
++    }
++}
+diff --git a/src/pages/keyboard/mod.rs b/src/pages/keyboard/mod.rs
+new file mode 100644
+index 0000000..2cbc361
+--- /dev/null
++++ b/src/pages/keyboard/mod.rs
+@@ -0,0 +1,165 @@
++//! The Keyboard page: which modifier keys swap, and a map of what each key does now.
++//!
++//! Both switches write `input.ron`, and crownpositor compiles the keymap again at once, so the
++//! map below follows the keys as they are.
++
++mod mapping;
++
++use crownos_config::schema::input;
++use crownui::kit::{INTER_FAMILY, icons, use_theme};
++use crownui::prelude::{
++    AnyView, Cx, IntoProp, Runtime, Semantic, Styled, View, bind, component, hstack, spacer,
++    text,
++};
++
++use crate::controls::switch;
++use crate::layout::{
++    glyph, setting_row_content, setting_row_desc, settings_card_titled, settings_divider,
++};
++use crate::pages::{PageDescriptor, page};
++use crate::state::Store;
++use crate::util::theme::tint;
++use mapping::{KeyMapping, SHORTCUTS, Swaps};
++
++pub const PAGE: PageDescriptor = PageDescriptor {
++    title: "Keyboard",
++    slug: "keyboard",
++    icon: icons::KEYBOARD,
++    keywords: &[
++        "command", "cmd", "control", "ctrl", "super", "option", "caps lock", "escape", "remap",
++        "modifier", "swap",
++    ],
++    build,
++};
++
++const KEYCAP_TEXT: f32 = 13.0;
++const KEYCAP_RADIUS: f32 = 6.0;
++const KEYCAP_WIDTH: f32 = 112.0;
++
++fn build(cx: &mut Cx, store: Store) -> AnyView {
++    let swaps = move |runtime: &mut Runtime| Swaps {
++        caps_and_escape: store.get(runtime, input::SwapCapsAndEsc),
++        control_and_super: store.get(runtime, input::SwapCtrlAndSuper),
++    };
++    let key_rows: Vec<AnyView> = (0..Swaps::default().mappings().len())
++        .flat_map(|index| {
++            let row = key_row(move |runtime| swaps(runtime).mappings()[index]).boxed();
++            let divider = (index > 0).then(|| settings_divider().boxed());
++            divider.into_iter().chain([row])
++        })
++        .collect();
++    let shortcut_rows: Vec<AnyView> = SHORTCUTS
++        .iter()
++        .enumerate()
++        .flat_map(|(index, shortcut)| {
++            let keys = bind(move |runtime| {
++                format!("{}  {}", swaps(runtime).key_for(shortcut.modifier), shortcut.key)
++            });
++            let row = setting_row_content(
++                hstack((label(shortcut.name), spacer(), keycap(keys, |_| false)))
++                    .w_full()
++                    .items_center(),
++            )
++            .boxed();
++            let divider = (index > 0).then(|| settings_divider().boxed());
++            divider.into_iter().chain([row])
++        })
++        .collect();
++
++    page(
++        &PAGE,
++        (
++            settings_card_titled(
++                "Modifier keys",
++                (
++                    setting_row_desc(
++                        "Use ⌘ Command as Control",
++                        "⌘C copies and ⌘V pastes, as on a Mac. Control then does what Super did: the desktop's own shortcuts",
++                        switch(cx, store, input::SwapCtrlAndSuper).label("Use Command as Control"),
++                    ),
++                    settings_divider(),
++                    setting_row_desc(
++                        "Swap Caps Lock and Escape",
++                        "Makes the Caps Lock key act as Escape and the Escape key act as Caps Lock",
++                        switch(cx, store, input::SwapCapsAndEsc).label("Swap Caps Lock and Escape"),
++                    ),
++                ),
++            ),
++            settings_card_titled("How your keys are mapped", key_rows),
++            settings_card_titled("Shortcuts on your keys", shortcut_rows),
++        ),
++    )
++}
++
++/// The printed key, an arrow, and what the key does now; a key that a swap moved stands out.
++fn key_row(mapping: impl Fn(&mut Runtime) -> KeyMapping + Copy + 'static) -> impl View {
++    let printed = keycap(bind(move |runtime| mapping(runtime).printed.to_owned()), |_| false);
++    let acts_as = keycap(
++        bind(move |runtime| mapping(runtime).acts_as.to_owned()),
++        move |runtime| mapping(runtime).changed,
++    );
++    let note = component(move |cx| {
++        let theme = use_theme(cx);
++        text(bind(move |runtime| {
++            if mapping(runtime).changed {
++                "Swapped".to_owned()
++            } else {
++                String::new()
++            }
++        }))
++        .text_size(KEYCAP_TEXT - 1.0)
++        .font_family(INTER_FAMILY)
++        .text_color(tint(theme, |theme| theme.accent.end))
++    });
++    setting_row_content(
++        hstack((
++            printed,
++            glyph(icons::ARROW_RIGHT),
++            acts_as,
++            spacer(),
++            note,
++        ))
++        .w_full()
++        .gap(12.0)
++        .items_center(),
++    )
++}
++
++/// A key drawn as a cap; in the accent colour while `highlighted` says so.
++fn keycap(
++    content: impl IntoProp<String> + 'static,
++    highlighted: impl Fn(&mut Runtime) -> bool + Copy + 'static,
++) -> impl View {
++    component(move |cx| {
++        let theme = use_theme(cx);
++        text(content)
++            .text_size(KEYCAP_TEXT)
++            .font_weight(500)
++            .font_family(INTER_FAMILY)
++            .min_w(KEYCAP_WIDTH)
++            .px(10.0)
++            .py(5.0)
++            .rounded(KEYCAP_RADIUS)
++            .text_color(bind(move |runtime| {
++                let on = highlighted(runtime);
++                theme.with(runtime, |theme| {
++                    if on { theme.text.on_accent } else { theme.text.body }
++                })
++            }))
++            .bg(bind(move |runtime| {
++                let on = highlighted(runtime);
++                theme.with(runtime, |theme| {
++                    if on { theme.accent.end } else { theme.surface.sunken }
++                })
++            }))
++    })
++}
++
++fn label(content: &'static str) -> impl View {
++    component(move |cx| {
++        let theme = use_theme(cx);
++        text(content)
++            .font_family(INTER_FAMILY)
++            .text_color(tint(theme, |theme| theme.text.body))
++    })
++}
+diff --git a/src/pages/mod.rs b/src/pages/mod.rs
+index 1cf001a..f624747 100644
+--- a/src/pages/mod.rs
++++ b/src/pages/mod.rs
+@@ -14,9 +14,12 @@ mod accounts;
+ mod appearance;
+ mod bluetooth;
+ mod cross_device;
++mod date_time;
++mod default_apps;
+ mod display;
+ mod input;
+ mod keybinds;
++mod keyboard;
+ mod lock_screen;
+ mod notifications;
+ mod performance;
+@@ -87,6 +90,7 @@ pub static GROUPS: &[PageGroup] = &[
+             sound::PAGE,
+             voice::PAGE,
+             input::PAGE,
++            keyboard::PAGE,
+         ],
+     },
+     PageGroup {
+@@ -97,10 +101,12 @@ pub static GROUPS: &[PageGroup] = &[
+         label: "System",
+         pages: &[
+             keybinds::PAGE,
++            date_time::PAGE,
+             notifications::PAGE,
+             screenshot::PAGE,
+             windows_apps::PAGE,
+             setup::BROWSER_PAGE,
++            default_apps::PAGE,
+             setup::DEVELOPER_TOOLS_PAGE,
+             performance::PAGE,
+             power::PAGE,

@@ -1,0 +1,134 @@
+From ba9ec6d06cf5bd79a1dffeb1e84f45eaced929e0 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 15:22:26 +0530
+Subject: [PATCH] Scan /Applications bundles and hide terminal apps
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/catalog/entry.rs |  5 +++++
+ src/catalog/scan.rs  | 20 ++++++++++++++++----
+ src/pad/drag.rs      | 11 ++++++++---
+ src/util/xdg.rs      | 13 +++++++++----
+ 4 files changed, 38 insertions(+), 11 deletions(-)
+
+diff --git a/src/catalog/entry.rs b/src/catalog/entry.rs
+index afda3f0..4585df1 100644
+--- a/src/catalog/entry.rs
++++ b/src/catalog/entry.rs
+@@ -39,6 +39,9 @@ impl AppEntry {
+         let shown = section.attr("Type") == Some(APPLICATION)
+             && !flag(&section, "NoDisplay")
+             && !flag(&section, "Hidden")
++            // A terminal program (vim, htop) is a command, not an app, so the app grid leaves
++            // it out, as /Applications does.
++            && !flag(&section, "Terminal")
+             && shown_in(&section, environment.desktops);
+         if !shown {
+             return None;
+@@ -131,6 +134,8 @@ mod tests {
+     fn hidden_and_foreign_entries_are_skipped() {
+         let hidden = format!("{APP}NoDisplay=true\n");
+         assert!(parse(&hidden, None, &[]).is_none());
++        let terminal = format!("{APP}Terminal=true\n");
++        assert!(parse(&terminal, None, &[]).is_none());
+         let kde_only = format!("{APP}OnlyShowIn=KDE;\n");
+         assert!(parse(&kde_only, None, &["CrownOS".to_owned()]).is_none());
+         assert!(parse(&kde_only, None, &["KDE".to_owned()]).is_some());
+diff --git a/src/catalog/scan.rs b/src/catalog/scan.rs
+index 8255c8a..b99083f 100644
+--- a/src/catalog/scan.rs
++++ b/src/catalog/scan.rs
+@@ -9,6 +9,7 @@ use super::{AppEntry, DESKTOP_EXTENSION, DesktopId, entry::Environment};
+ use crate::util::{locale, xdg};
+ 
+ const MAX_DEPTH: usize = 4;
++const APP_BUNDLE_EXTENSION: &str = "app";
+ 
+ pub fn default_dirs() -> Vec<PathBuf> {
+     xdg::application_dirs()
+@@ -43,6 +44,16 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<AppEntry> {
+     entries
+ }
+ 
++/// A desktop file directly inside a `<Name>.app` bundle keeps its own file name as its id, so
++/// the bundle shadows the same app in the XDG folders instead of listing it twice.
++fn bundle_desktop_id(path: &Path) -> Option<DesktopId> {
++    let bundle = path.parent()?;
++    if bundle.extension()? != APP_BUNDLE_EXTENSION {
++        return None;
++    }
++    DesktopId::from_relative(Path::new(path.file_name()?))
++}
++
+ fn collect(root: &Path, dir: &Path, depth: usize, files: &mut Vec<(DesktopId, PathBuf)>) {
+     let Ok(listing) = fs::read_dir(dir) else {
+         return;
+@@ -55,10 +66,11 @@ fn collect(root: &Path, dir: &Path, depth: usize, files: &mut Vec<(DesktopId, Pa
+         } else if path
+             .extension()
+             .is_some_and(|extension| extension == DESKTOP_EXTENSION)
+-            && let Some(id) = path
+-                .strip_prefix(root)
+-                .ok()
+-                .and_then(DesktopId::from_relative)
++            && let Some(id) = bundle_desktop_id(&path).or_else(|| {
++                path.strip_prefix(root)
++                    .ok()
++                    .and_then(DesktopId::from_relative)
++            })
+         {
+             files.push((id, path));
+         }
+diff --git a/src/pad/drag.rs b/src/pad/drag.rs
+index e818211..9aec64f 100644
+--- a/src/pad/drag.rs
++++ b/src/pad/drag.rs
+@@ -89,9 +89,14 @@ pub fn lift(cx: &mut Cx, pad: Pad, item: &Item, grip: Point, origin: Origin) {
+     if let Some(path) = &path {
+         items.push((URI_LIST.to_owned(), uri_list(path)));
+     }
+-    if !cx.start_drag(DragSource { items, icon, ..DragSource::default() }, move |cx, outcome| {
+-        land(cx, pad, outcome)
+-    }) {
++    if !cx.start_drag(
++        DragSource {
++            items,
++            icon,
++            ..DragSource::default()
++        },
++        move |cx, outcome| land(cx, pad, outcome),
++    ) {
+         return;
+     }
+     let gap = pad
+diff --git a/src/util/xdg.rs b/src/util/xdg.rs
+index 778756b..bd696be 100644
+--- a/src/util/xdg.rs
++++ b/src/util/xdg.rs
+@@ -7,17 +7,22 @@ use std::{
+ const APPLICATIONS: &str = "applications";
+ const LOCAL_DATA: &str = ".local/share";
+ const SYSTEM_DATA: &str = "/usr/local/share:/usr/share";
++/// The macOS-style folder of GUI apps, one `<Name>.app` bundle each. It comes first, so its
++/// bundles shadow the same desktop ids in the XDG folders.
++pub const APPLICATIONS_FOLDER: &str = "/Applications";
+ 
+-/// Where applications are installed, the user's own first so they shadow the system's.
++/// Where applications are installed: `/Applications`, then the user's own, then the system's.
+ pub fn application_dirs() -> Vec<PathBuf> {
+-    data_dirs(
++    let xdg_dirs = data_dirs(
+         env::var_os("XDG_DATA_HOME"),
+         env::var_os("HOME"),
+         env::var_os("XDG_DATA_DIRS"),
+     )
+     .into_iter()
+-    .map(|dir| dir.join(APPLICATIONS))
+-    .collect()
++    .map(|dir| dir.join(APPLICATIONS));
++    std::iter::once(PathBuf::from(APPLICATIONS_FOLDER))
++        .chain(xdg_dirs)
++        .collect()
+ }
+ 
+ /// `$XDG_DATA_HOME` then `$XDG_DATA_DIRS`, each falling back to its default when unset or empty;
