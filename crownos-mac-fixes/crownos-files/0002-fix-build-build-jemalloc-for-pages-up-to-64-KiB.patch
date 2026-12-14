@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(build): build jemalloc for pages up to 64 KiB
+
+jemalloc keeps the page size of the build machine. The Arm CI runners
+use 4 KiB pages, so crownos-files stopped at start on Asahi Linux, which
+uses 16 KiB pages: "Unsupported system page size".
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ .cargo/config.toml | 4 ++++
+ 1 file changed, 4 insertions(+)
+ create mode 100644 .cargo/config.toml
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+new file mode 100644
+index 0000000..46148b6
+--- /dev/null
++++ b/.cargo/config.toml
+@@ -0,0 +1,4 @@
++[env]
++# jemalloc keeps the page size of the build machine. 64 KiB pages (2^16) also work on
++# systems with 4 KiB and 16 KiB pages, such as Asahi Linux on Apple silicon.
++JEMALLOC_SYS_WITH_LG_PAGE = "16"
+-- 
+2.56.1
+

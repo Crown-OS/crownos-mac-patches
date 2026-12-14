@@ -28,7 +28,7 @@ yet. Each fixes the High findings of the CrownOS security audit named in its com
 | `crownos-appstore/` | Downloaded index is validated; HTTPS only, no redirects (part of 2) |
 | `crownos-config/` | A bad key drops only that key; trust list fails closed; save keeps damaged files (H1, H2) |
 | `crownos-diskmanager/` | Offline ext resize repairs first; grow checks first (1) |
-| `crownos-files/` | Only the user's own trash on shared mounts; restores stay on their mount (1, 2) |
+| `crownos-files/` | Only the user's own trash on shared mounts; restores stay on their mount (1, 2). 0002: jemalloc works with 16 KiB pages |
 | `crownos-home/` | Dropped files are never written through a link (1) |
 | `crownos-inference/` | Metadata nesting and block count capped; server survives accept errors (1, 2, 3) |
 | `crownos-plugins/` | Static contributions wait for consent; grants follow the capability scope (1, 2, 3) |
