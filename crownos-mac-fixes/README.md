@@ -8,6 +8,7 @@ commits the CrownOS workspace's `main` points to:
 | Folder | Patch | Upstream PR |
 |---|---|---|
 | `crownos-iso/` | Start the Apple N1 Wi-Fi and Bluetooth radio on M5 Macs at boot (`crownos-n1-radio.service` in crownos-base). Remove it when [aurora-silicon/linux#4624](https://github.com/aurora-silicon/linux/pull/4624) is in `linux-aurora`; until then it is harmless. 0002: install v4l2loopback and load it as the "CrownLink Camera" device, so the iPhone camera shows in camera apps | None yet |
+| `crownlink-linux/` | 0002: `crownlink-ctl`, a command that starts and stops a linked phone's camera (`crownlink-ctl camera [front]`) and microphone (`crownlink-ctl mic`). No CrownOS app calls these IPC methods yet. (0001 is the audit fix below.) | None yet |
 | `llts-protocol/` | Build `llts-android` for iOS: a C surface (`capi` feature, `include/llts.h`) with the same calls as the JNI bridge, and a media inbox where the iOS app pushes H.264 and microphone PCM for CrownLink camera and mic. The Android build does not change | None yet |
 | `crownpositor/` | Render on the GPU when the display controller has no render node | [Crown-OS/crownpositor#32](https://github.com/Crown-OS/crownpositor/pull/32) |
 | `ffsp-protocol/` | Ask before trusting a new device, and write nothing before Accept | [Crown-OS/ffsp-protocol#2](https://github.com/Crown-OS/ffsp-protocol/pull/2) |
