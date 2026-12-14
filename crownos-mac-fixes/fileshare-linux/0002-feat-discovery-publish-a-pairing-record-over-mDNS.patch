@@ -1,0 +1,218 @@
+From af9da523586d6dedc572d316713c267bee44212a Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:05:18 +0530
+Subject: [PATCH 2/3] feat(discovery): publish a pairing record over mDNS
+
+MdnsBeacon publishes one _crowncrate._tcp record for each link secret it gets. A record for pairing has the extra TXT key pair=1. random_secret() makes the secret for that record.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/ffsp-linux/src/discovery/mdns.rs      | 88 +++++++++++++++-----
+ crates/ffsp-linux/src/discovery/mod.rs       |  2 +-
+ crates/ffsp-linux/src/lib.rs                 |  1 +
+ crates/ffsp-linux/src/utils/mod.rs           |  1 +
+ crates/ffsp-linux/src/utils/random_secret.rs | 12 +++
+ 5 files changed, 80 insertions(+), 24 deletions(-)
+ create mode 100644 crates/ffsp-linux/src/utils/mod.rs
+ create mode 100644 crates/ffsp-linux/src/utils/random_secret.rs
+
+diff --git a/crates/ffsp-linux/src/discovery/mdns.rs b/crates/ffsp-linux/src/discovery/mdns.rs
+index c48c4e2..babdf60 100644
+--- a/crates/ffsp-linux/src/discovery/mdns.rs
++++ b/crates/ffsp-linux/src/discovery/mdns.rs
+@@ -1,5 +1,5 @@
+ use std::collections::HashMap;
+-use std::net::Ipv4Addr;
++use std::net::{Ipv4Addr, SocketAddrV4};
+ 
+ use ffsp_protocol::device::{Capabilities, DeviceClass};
+ use ffsp_protocol::discovery::{
+@@ -24,13 +24,38 @@ impl MdnsSighting {
+     }
+ }
+ 
++/// What one published record is for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum BeaconPurpose {
++    /// Recognised only by the device that holds the secret of this link.
++    Link,
++    /// Shown to devices that are not paired yet. Its secret is random, so its identifier tells
++    /// nothing about this machine.
++    Pairing,
++}
++
++/// One record to publish: the secret its identifier comes from, and what it is for.
++#[derive(Debug, Clone, Copy)]
++pub struct BeaconRecord<'a> {
++    pub secret: &'a LinkSecret,
++    pub purpose: BeaconPurpose,
++}
++
++/// What every record says about this device.
++#[derive(Debug, Clone, Copy)]
++pub struct BeaconHost {
++    pub class: DeviceClass,
++    pub capabilities: Capabilities,
++    pub listener: SocketAddrV4,
++}
++
+ /// Publishes and watches the beacon on the local network.
+ ///
+ /// The same 24 bytes travel here and over Bluetooth low energy, hex-encoded into a TXT record,
+ /// so a device seen on both planes resolves to one peer rather than two.
+ pub struct MdnsBeacon {
+     daemon: ServiceDaemon,
+-    registered: Option<String>,
++    registered: Vec<String>,
+ }
+ 
+ impl core::fmt::Debug for MdnsBeacon {
+@@ -46,53 +71,67 @@ impl MdnsBeacon {
+     pub fn new() -> Result<Self> {
+         Ok(Self {
+             daemon: ServiceDaemon::new()?,
+-            registered: None,
++            registered: Vec::new(),
+         })
+     }
+ 
+-    /// Announces this device under a name derived from its beacon, not from its hostname.
++    /// Announces this device once for each record, under names derived from the beacons, not
++    /// from the hostname. Replaces what was published before.
+     ///
+     /// A hostname would identify the machine to anyone listening; the ephemeral identifier only
+-    /// means something to a device that has already been paired with.
++    /// means something to a device that has already been paired with. The pairing record adds
++    /// the `pair=1` key, so that a new device knows which record it can connect to.
+     pub fn publish(
+         &mut self,
+-        secret: &LinkSecret,
+-        class: DeviceClass,
+-        capabilities: Capabilities,
++        records: &[BeaconRecord<'_>],
++        host: &BeaconHost,
+         epoch: Epoch,
+-        address: Ipv4Addr,
+-        port: u16,
+     ) -> Result<()> {
+-        let identifier = ephemeral_id(secret, epoch);
+-        let advertisement = Advertisement::new(class, identifier, epoch, capabilities);
+-        let record = TxtRecord {
++        self.unpublish();
++        for record in records {
++            let fullname = self.register(record, host, epoch)?;
++            self.registered.push(fullname);
++        }
++        Ok(())
++    }
++
++    fn register(
++        &self,
++        record: &BeaconRecord<'_>,
++        host: &BeaconHost,
++        epoch: Epoch,
++    ) -> Result<String> {
++        let identifier = ephemeral_id(record.secret, epoch);
++        let advertisement = Advertisement::new(host.class, identifier, epoch, host.capabilities);
++        let txt = TxtRecord {
+             advertisement,
+-            port,
++            port: host.listener.port(),
+         };
+-        let properties: HashMap<String, String> = record
++        let mut properties: HashMap<String, String> = txt
+             .to_pairs()
+             .into_iter()
+             .map(|(key, value)| (key.to_owned(), value))
+             .collect();
++        if record.purpose == BeaconPurpose::Pairing {
++            properties.insert(PAIRING_KEY.to_owned(), "1".to_owned());
++        }
+ 
+         let instance = short_name(&identifier);
+-        let host = format!("{instance}.local.");
++        let hostname = format!("{instance}.local.");
+         let info = ServiceInfo::new(
+             SERVICE_TYPE_DOMAIN,
+             &instance,
+-            &host,
+-            &address.to_string()[..],
+-            port,
++            &hostname,
++            &host.listener.ip().to_string()[..],
++            host.listener.port(),
+             properties,
+         )?;
+-        self.unpublish();
+         self.daemon.register(info)?;
+-        self.registered = Some(format!("{instance}.{SERVICE_TYPE_DOMAIN}"));
+-        Ok(())
++        Ok(format!("{instance}.{SERVICE_TYPE_DOMAIN}"))
+     }
+ 
+     pub fn unpublish(&mut self) {
+-        if let Some(fullname) = self.registered.take() {
++        for fullname in self.registered.drain(..) {
+             let _ = self.daemon.unregister(&fullname);
+         }
+     }
+@@ -127,6 +166,9 @@ impl Drop for MdnsBeacon {
+     }
+ }
+ 
++/// The TXT key that marks the record a device that is not paired yet can connect to.
++const PAIRING_KEY: &str = "pair";
++
+ /// The protocol crate names the service; mDNS wants it with a trailing domain.
+ const SERVICE_TYPE_DOMAIN: &str = concat!("_crowncrate._tcp", ".local.");
+ 
+diff --git a/crates/ffsp-linux/src/discovery/mod.rs b/crates/ffsp-linux/src/discovery/mod.rs
+index 00abf41..09f8a38 100644
+--- a/crates/ffsp-linux/src/discovery/mod.rs
++++ b/crates/ffsp-linux/src/discovery/mod.rs
+@@ -7,4 +7,4 @@ pub mod ble;
+ pub mod mdns;
+ 
+ pub use ble::BleBeacon;
+-pub use mdns::MdnsBeacon;
++pub use mdns::{BeaconHost, BeaconPurpose, BeaconRecord, MdnsBeacon};
+diff --git a/crates/ffsp-linux/src/lib.rs b/crates/ffsp-linux/src/lib.rs
+index 65e8a82..c69e6a9 100644
+--- a/crates/ffsp-linux/src/lib.rs
++++ b/crates/ffsp-linux/src/lib.rs
+@@ -9,6 +9,7 @@ pub mod error;
+ pub mod medium;
+ pub mod net;
+ pub mod store;
++pub mod utils;
+ 
+ pub use error::{LinuxError, Result};
+ pub use store::FileLinkStore;
+diff --git a/crates/ffsp-linux/src/utils/mod.rs b/crates/ffsp-linux/src/utils/mod.rs
+new file mode 100644
+index 0000000..503da44
+--- /dev/null
++++ b/crates/ffsp-linux/src/utils/mod.rs
+@@ -0,0 +1 @@
++pub mod random_secret;
+diff --git a/crates/ffsp-linux/src/utils/random_secret.rs b/crates/ffsp-linux/src/utils/random_secret.rs
+new file mode 100644
+index 0000000..048272e
+--- /dev/null
++++ b/crates/ffsp-linux/src/utils/random_secret.rs
+@@ -0,0 +1,12 @@
++use std::io::Read;
++
++use ffsp_protocol::link::LinkSecret;
++
++use crate::error::Result;
++
++/// A link secret that no device holds, from the kernel's random source.
++pub fn random_secret() -> Result<LinkSecret> {
++    let mut bytes = [0; LinkSecret::LEN];
++    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
++    Ok(LinkSecret::from_bytes(bytes))
++}
+-- 
+2.54.0 (Apple Git-157)
+

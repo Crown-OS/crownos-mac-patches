@@ -1,0 +1,174 @@
+From 627e3115f26264d2109c81829d47fc7d72e57a46 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 19:05:18 +0530
+Subject: [PATCH 3/3] feat(fileshare-linux): announce on mDNS while waiting for
+ a phone
+
+While the Wi-Fi lane waits for a phone, publish the records of the paired devices and one pairing record, and publish them again at each epoch. If mDNS fails, continue without it.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/fileshare-linux/src/announce.rs | 85 ++++++++++++++++++++++++++
+ crates/fileshare-linux/src/main.rs     |  1 +
+ crates/fileshare-linux/src/session.rs  | 13 +++-
+ 3 files changed, 97 insertions(+), 2 deletions(-)
+ create mode 100644 crates/fileshare-linux/src/announce.rs
+
+diff --git a/crates/fileshare-linux/src/announce.rs b/crates/fileshare-linux/src/announce.rs
+new file mode 100644
+index 0000000..33b37a3
+--- /dev/null
++++ b/crates/fileshare-linux/src/announce.rs
+@@ -0,0 +1,85 @@
++use std::net::{SocketAddr, SocketAddrV4};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use anyhow::{Result, anyhow};
++use ffsp_linux::FileLinkStore;
++use ffsp_linux::discovery::{BeaconHost, BeaconPurpose, BeaconRecord, MdnsBeacon};
++use ffsp_linux::medium::TcpMedium;
++use ffsp_linux::utils::random_secret::random_secret;
++use ffsp_protocol::device::{Capabilities, DeviceClass};
++use ffsp_protocol::discovery::{EPOCH_SECONDS, Epoch};
++use ffsp_protocol::link::{LinkSecret, LinkStore};
++use ffsp_protocol::medium::LaneChannel;
++
++/// Accepts the first phone on `listener`, and announces this computer on the local network
++/// until then, so the phone can find it without an address typed in.
++///
++/// The announcement is a convenience: if mDNS cannot start, the listener still waits.
++pub(crate) async fn accept_announced(
++    listener: &TcpMedium,
++    store: &FileLinkStore,
++    class: DeviceClass,
++    capabilities: Capabilities,
++) -> Result<(LaneChannel, SocketAddr)> {
++    let mut beacon = start_beacon(listener, store, class, capabilities);
++    loop {
++        let seconds = unix_seconds()?;
++        if let Some((beacon, secrets, host)) = beacon.as_mut()
++            && let Err(error) =
++                beacon.publish(&records(secrets), host, Epoch::from_unix_seconds(seconds))
++        {
++            tracing::warn!("could not announce this computer on the local network: {error:#}");
++        }
++        let next_epoch = Duration::from_secs(EPOCH_SECONDS - seconds % EPOCH_SECONDS);
++        tokio::select! {
++            accepted = listener.accept() => return Ok(accepted?),
++            () = tokio::time::sleep(next_epoch) => {}
++        }
++    }
++}
++
++type Announcement = (MdnsBeacon, Vec<(LinkSecret, BeaconPurpose)>, BeaconHost);
++
++fn start_beacon(
++    listener: &TcpMedium,
++    store: &FileLinkStore,
++    class: DeviceClass,
++    capabilities: Capabilities,
++) -> Option<Announcement> {
++    let started = (|| -> Result<Announcement> {
++        let SocketAddr::V4(address) = listener.local_addr()? else {
++            return Err(anyhow!("the listener is not on an IPv4 address"));
++        };
++        let mut secrets: Vec<_> = store
++            .all()?
++            .into_iter()
++            .map(|record| (record.secret, BeaconPurpose::Link))
++            .collect();
++        secrets.push((random_secret()?, BeaconPurpose::Pairing));
++        let host = BeaconHost {
++            class,
++            capabilities,
++            listener: SocketAddrV4::new(*address.ip(), address.port()),
++        };
++        Ok((MdnsBeacon::new()?, secrets, host))
++    })();
++    started
++        .inspect_err(|error| {
++            tracing::warn!("local network discovery is off: {error:#}");
++        })
++        .ok()
++}
++
++fn records(secrets: &[(LinkSecret, BeaconPurpose)]) -> Vec<BeaconRecord<'_>> {
++    secrets
++        .iter()
++        .map(|(secret, purpose)| BeaconRecord {
++            secret,
++            purpose: *purpose,
++        })
++        .collect()
++}
++
++fn unix_seconds() -> Result<u64> {
++    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
++}
+diff --git a/crates/fileshare-linux/src/main.rs b/crates/fileshare-linux/src/main.rs
+index bdefa5c..78c271f 100644
+--- a/crates/fileshare-linux/src/main.rs
++++ b/crates/fileshare-linux/src/main.rs
+@@ -4,6 +4,7 @@
+ //! comes from `ffsp-linux`; everything above the lane comes from `ffsp-protocol`. What is here
+ //! is the arrangement: which mediums to bring up, in which order, and what to do once they are.
+ 
++mod announce;
+ mod consent;
+ mod doctor;
+ mod report;
+diff --git a/crates/fileshare-linux/src/session.rs b/crates/fileshare-linux/src/session.rs
+index 84aefb7..1ccd369 100644
+--- a/crates/fileshare-linux/src/session.rs
++++ b/crates/fileshare-linux/src/session.rs
+@@ -17,6 +17,7 @@ use ffsp_protocol::metrics::TransferReport;
+ use ffsp_protocol::platform::PowerHint;
+ use ffsp_protocol::wire::LaneId;
+ 
++use crate::announce::accept_announced;
+ use crate::consent::{self, Asker, LinkTrust, OfferConsent, Terminal};
+ 
+ /// How long to wait for the phone to appear on a medium before giving up on it.
+@@ -80,6 +81,7 @@ pub(crate) struct Rig {
+     usb_tcp: Option<Arc<TcpMedium>>,
+     peer: Option<DeviceId>,
+     asker: Box<dyn Asker + Send>,
++    store: Arc<FileLinkStore>,
+ }
+ 
+ impl Rig {
+@@ -93,7 +95,7 @@ impl Rig {
+         std::fs::create_dir_all(&options.destination)
+             .with_context(|| format!("creating {}", options.destination.display()))?;
+ 
+-        let config = EngineConfig::new(identity, store, options.destination.clone())
++        let config = EngineConfig::new(identity, store.clone(), options.destination.clone())
+             .with_name(options.name.clone())
+             .with_class(DeviceClass::Laptop)
+             .with_capabilities(capabilities_of(&options.mediums))
+@@ -114,6 +116,7 @@ impl Rig {
+             usb_tcp: None,
+             peer: None,
+             asker: Box::new(Terminal),
++            store,
+         })
+     }
+ 
+@@ -157,7 +160,13 @@ impl Rig {
+             Medium::WifiInfra => {
+                 let listener = self.listener().await?;
+                 tracing::info!(port = self.options.port, "waiting for the phone over Wi-Fi");
+-                let (channel, peer) = listener.accept().await?;
++                let (channel, peer) = accept_announced(
++                    &listener,
++                    &self.store,
++                    DeviceClass::Laptop,
++                    capabilities_of(&self.options.mediums),
++                )
++                .await?;
+                 tracing::info!(%peer, "Wi-Fi connected");
+                 channel
+             }
+-- 
+2.54.0 (Apple Git-157)
+
