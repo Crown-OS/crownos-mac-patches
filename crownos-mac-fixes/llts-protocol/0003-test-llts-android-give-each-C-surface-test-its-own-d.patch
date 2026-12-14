@@ -1,0 +1,51 @@
+From e54d89e1caf993846ede85d3f0264420f82366d7 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:32:13 +0530
+Subject: [PATCH] test(llts-android): give each C surface test its own
+ directory
+
+The tests run at the same time and shared one directory, so one test
+could remove the identity files of the other.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/llts-android/src/capi/tests.rs | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/crates/llts-android/src/capi/tests.rs b/crates/llts-android/src/capi/tests.rs
+index 9c1bb60..65c99e8 100644
+--- a/crates/llts-android/src/capi/tests.rs
++++ b/crates/llts-android/src/capi/tests.rs
+@@ -28,8 +28,9 @@ fn c(text: &str) -> CString {
+     text
+ }
+ 
+-fn started() -> (i64, std::path::PathBuf) {
+-    let directory = std::env::temp_dir().join(format!("llts-capi-{}", std::process::id()));
++/// A runtime in a directory of its own: the tests run at the same time.
++fn started(test: &str) -> (i64, std::path::PathBuf) {
++    let directory = std::env::temp_dir().join(format!("llts-capi-{}-{test}", std::process::id()));
+     let config = c(r#"{"name":"iPhone","port":0}"#);
+     let files = c(&directory.to_string_lossy());
+     // SAFETY: both are NUL-terminated strings that live through the call.
+@@ -45,7 +46,7 @@ fn started() -> (i64, std::path::PathBuf) {
+ 
+ #[test]
+ fn a_runtime_starts_reports_ready_and_stops_through_the_c_surface() {
+-    let (handle, directory) = started();
++    let (handle, directory) = started("ready");
+     let Some(first) = owned(llts_next_event(handle)) else {
+         panic!("no first event");
+     };
+@@ -72,7 +73,7 @@ fn a_bad_argument_fails_with_a_reason_on_this_thread() {
+ fn a_push_to_a_stream_that_never_started_is_refused() {
+     use super::media::llts_push_video;
+ 
+-    let (handle, directory) = started();
++    let (handle, directory) = started("push");
+     let peer = c(&"07".repeat(32));
+     let unit = [0u8, 0, 0, 1, 0x65];
+     // SAFETY: the peer string and the unit live through the call.
+-- 
+2.56.1
+
