@@ -1,0 +1,148 @@
+From 2df7a961190e183aa4525d2c75b5830511971ae0 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:55:58 +0530
+Subject: [PATCH] feat(crownos-base): start the Apple N1 radio on M5 Macs
+
+The apple_centauri driver of the Aurora kernel finds the N1 Wi-Fi and
+Bluetooth radio but does not start its firmware
+(aurora-silicon/linux#4616), so an M5 Mac has no Wi-Fi and no Bluetooth.
+
+crownos-n1-radio.service writes the boot steps 1, 2 and 3 to the
+driver's debugfs rom_boot file at boot. It does nothing on a computer
+without an N1, and nothing if a boot was already tried on the radio, so
+it stops having an effect when the kernel starts the N1 itself
+(aurora-silicon/linux#4624).
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ packaging/crownos-base/PKGBUILD               |  8 +++
+ .../crownos-base/n1-radio/crownos-n1-radio    | 60 +++++++++++++++++++
+ .../n1-radio/crownos-n1-radio.service         | 13 ++++
+ .../crownos-base/systemd/80-crownos.preset    |  1 +
+ 4 files changed, 82 insertions(+)
+ create mode 100755 packaging/crownos-base/n1-radio/crownos-n1-radio
+ create mode 100644 packaging/crownos-base/n1-radio/crownos-n1-radio.service
+
+diff --git a/packaging/crownos-base/PKGBUILD b/packaging/crownos-base/PKGBUILD
+index dcc2adf..a2ac133 100644
+--- a/packaging/crownos-base/PKGBUILD
++++ b/packaging/crownos-base/PKGBUILD
+@@ -52,6 +52,7 @@ package() {
+     _package_automount
+     _package_updates
+     _package_brightness
++    _package_n1_radio
+     _package_remote_desktop
+     _package_ptrace_scope
+     _package_gaming_tuning
+@@ -165,6 +166,13 @@ _package_brightness() {
+     install -Dm644 -t "$pkgdir/usr/lib/udev/rules.d" "$startdir/brightness/70-crownos-ddc.rules"
+ }
+ 
++# The Aurora kernel does not start the firmware of the N1 radio of M5 Macs.
++# crownos-n1-radio starts it, and does nothing on a computer without an N1.
++_package_n1_radio() {
++    install -Dm755 -t "$pkgdir/usr/lib/crownos" "$startdir/n1-radio/crownos-n1-radio"
++    install -Dm644 -t "$pkgdir/usr/lib/systemd/system" "$startdir/n1-radio/crownos-n1-radio.service"
++}
++
+ # crownos-remoted ships in crownos-remote-desktop. The unit is installed but not
+ # enabled: the user turns sharing on in remote_desktop.ron and with
+ # `systemctl --user enable --now crownos-remoted`.
+diff --git a/packaging/crownos-base/n1-radio/crownos-n1-radio b/packaging/crownos-base/n1-radio/crownos-n1-radio
+new file mode 100755
+index 0000000..951ed36
+--- /dev/null
++++ b/packaging/crownos-base/n1-radio/crownos-n1-radio
+@@ -0,0 +1,60 @@
++#!/bin/sh
++# Starts the firmware of the Apple N1 Wi-Fi and Bluetooth radio on M5 Macs.
++#
++# The apple_centauri driver of the Aurora kernel finds the N1 but does not start
++# its firmware (aurora-silicon/linux#4616). Until the kernel starts it at probe
++# (aurora-silicon/linux#4624), this script writes the three boot steps to the
++# driver's debugfs file: 1 loads the firmware, 2 resets the PCIe port, 3 starts
++# the IPC and attaches Bluetooth. If a boot was already tried on the radio, the
++# script does nothing, so a kernel that starts the N1 makes this script a no-op.
++set -u
++
++debug=/sys/kernel/debug/apple_centauri
++
++has_n1() {
++    for device in /sys/bus/pci/devices/*; do
++        [ "$(cat "$device/vendor")" = 0x106b ] || continue
++        case $(cat "$device/device") in
++        0x1900 | 0x1901 | 0x1902) return 0 ;;
++        esac
++    done
++    return 1
++}
++
++boot() {
++    for step in 1 2 3; do
++        echo "$step" >"$1/rom_boot" || return 1
++        sleep 1
++    done
++}
++
++has_n1 || exit 0
++
++modprobe -q apple_centauri
++mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug
++
++waited=0
++until ls "$debug"/*/rom_boot >/dev/null 2>&1; do
++    if [ "$waited" -ge 20 ]; then
++        echo "no $debug/*/rom_boot: this kernel cannot start the N1 from user space" >&2
++        exit 1
++    fi
++    waited=$((waited + 1))
++    sleep 1
++done
++
++for function in "$debug"/*/; do
++    function=${function%/}
++    [ -e "$function/rom_boot" ] || continue
++    if grep -q 'firmware_boot=attempted' "$function/status"; then
++        echo "${function##*/}: the kernel already started the N1"
++        exit 0
++    fi
++    if boot "$function"; then
++        cat "$function/status"
++        exit 0
++    fi
++    echo "${function##*/}: a boot step failed" >&2
++done
++echo "could not start the N1 on any function" >&2
++exit 1
+diff --git a/packaging/crownos-base/n1-radio/crownos-n1-radio.service b/packaging/crownos-base/n1-radio/crownos-n1-radio.service
+new file mode 100644
+index 0000000..e4abe98
+--- /dev/null
++++ b/packaging/crownos-base/n1-radio/crownos-n1-radio.service
+@@ -0,0 +1,13 @@
++[Unit]
++Description=Start the Apple N1 Wi-Fi and Bluetooth radio
++Documentation=https://github.com/aurora-silicon/linux/issues/4616
++After=systemd-modules-load.service local-fs.target
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++ExecStart=/usr/lib/crownos/crownos-n1-radio
++TimeoutStartSec=90s
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/packaging/crownos-base/systemd/80-crownos.preset b/packaging/crownos-base/systemd/80-crownos.preset
+index 577e9d3..7a1718e 100644
+--- a/packaging/crownos-base/systemd/80-crownos.preset
++++ b/packaging/crownos-base/systemd/80-crownos.preset
+@@ -9,3 +9,4 @@ enable scx_loader.service
+ enable dmemcg-booster-system.service
+ enable snapper-cleanup.timer
+ enable crownos-updated.service
++enable crownos-n1-radio.service
+-- 
+2.54.0 (Apple Git-157)
+

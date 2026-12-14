@@ -7,6 +7,7 @@ commits the CrownOS workspace's `main` points to:
 
 | Folder | Patch | Upstream PR |
 |---|---|---|
+| `crownos-iso/` | Start the Apple N1 Wi-Fi and Bluetooth radio on M5 Macs at boot (`crownos-n1-radio.service` in crownos-base). Remove it when [aurora-silicon/linux#4624](https://github.com/aurora-silicon/linux/pull/4624) is in `linux-aurora`; until then it is harmless | None yet |
 | `crownpositor/` | Render on the GPU when the display controller has no render node | [Crown-OS/crownpositor#32](https://github.com/Crown-OS/crownpositor/pull/32) |
 | `ffsp-protocol/` | Ask before trusting a new device, and write nothing before Accept | [Crown-OS/ffsp-protocol#2](https://github.com/Crown-OS/ffsp-protocol/pull/2) |
 | `fileshare-linux/` | Ask before linking a new phone or taking a file; tighten Bluetooth pairing (also adds the `usbnet` iPhone USB tether medium) | [Crown-OS/fileshare-linux#2](https://github.com/Crown-OS/fileshare-linux/pull/2) |
