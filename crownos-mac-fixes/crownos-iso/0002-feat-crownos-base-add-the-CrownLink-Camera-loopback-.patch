@@ -1,0 +1,94 @@
+From 02bed49c8f34e8240ae4d37a78c0a380a70a7930 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:04:18 +0000
+Subject: [PATCH] feat(crownos-base): add the CrownLink Camera loopback device
+
+crownlink-linux writes the camera of a linked phone to a v4l2loopback
+device, but no install had one. Install v4l2loopback-dkms and the
+kernel headers it builds against, load the module at boot and name the
+device "CrownLink Camera" with exclusive_caps=1, so that browsers list
+it as a camera.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ packages/desktop.list                                     | 1 +
+ packages/system.list                                      | 1 +
+ packaging/crownos-base/PKGBUILD                           | 8 ++++++++
+ .../crownos-base/crownlink/crownlink-camera-modprobe.conf | 4 ++++
+ .../crownos-base/crownlink/crownlink-camera-modules.conf  | 3 +++
+ 5 files changed, 17 insertions(+)
+ create mode 100644 packaging/crownos-base/crownlink/crownlink-camera-modprobe.conf
+ create mode 100644 packaging/crownos-base/crownlink/crownlink-camera-modules.conf
+
+diff --git a/packages/desktop.list b/packages/desktop.list
+index 787fcf9..7f21899 100644
+--- a/packages/desktop.list
++++ b/packages/desktop.list
+@@ -52,6 +52,7 @@ ttf-firacode-nerd
+ ttf-jetbrains-mono-nerd
+ ttf-nerd-fonts-symbols
+ udisks2
++v4l2loopback-dkms
+ vulkan-icd-loader
+ vulkan-intel
+ vulkan-nouveau
+diff --git a/packages/system.list b/packages/system.list
+index 014a85d..aae62cd 100644
+--- a/packages/system.list
++++ b/packages/system.list
+@@ -3,6 +3,7 @@
+ base
+ efibootmgr
+ linux
++linux-headers
+ linux-firmware
+ mkinitcpio
+ nvim
+diff --git a/packaging/crownos-base/PKGBUILD b/packaging/crownos-base/PKGBUILD
+index a2ac133..1142c33 100644
+--- a/packaging/crownos-base/PKGBUILD
++++ b/packaging/crownos-base/PKGBUILD
+@@ -53,6 +53,7 @@ package() {
+     _package_updates
+     _package_brightness
+     _package_n1_radio
++    _package_crownlink_camera
+     _package_remote_desktop
+     _package_ptrace_scope
+     _package_gaming_tuning
+@@ -173,6 +174,13 @@ _package_n1_radio() {
+     install -Dm644 -t "$pkgdir/usr/lib/systemd/system" "$startdir/n1-radio/crownos-n1-radio.service"
+ }
+ 
++# crownlink-linux writes the camera of a linked phone to a v4l2loopback device.
++# The options name the device, so camera apps show it as "CrownLink Camera".
++_package_crownlink_camera() {
++    install -Dm644 "$startdir/crownlink/crownlink-camera-modprobe.conf" "$pkgdir/usr/lib/modprobe.d/crownlink-camera.conf"
++    install -Dm644 "$startdir/crownlink/crownlink-camera-modules.conf" "$pkgdir/usr/lib/modules-load.d/crownlink-camera.conf"
++}
++
+ # crownos-remoted ships in crownos-remote-desktop. The unit is installed but not
+ # enabled: the user turns sharing on in remote_desktop.ron and with
+ # `systemctl --user enable --now crownos-remoted`.
+diff --git a/packaging/crownos-base/crownlink/crownlink-camera-modprobe.conf b/packaging/crownos-base/crownlink/crownlink-camera-modprobe.conf
+new file mode 100644
+index 0000000..aa7576b
+--- /dev/null
++++ b/packaging/crownos-base/crownlink/crownlink-camera-modprobe.conf
+@@ -0,0 +1,4 @@
++# One v4l2loopback device for crownlink-linux. It writes the phone's camera to it,
++# and camera apps see it as "CrownLink Camera". exclusive_caps=1 lets browsers
++# and other apps that list only capture devices find it.
++options v4l2loopback devices=1 card_label="CrownLink Camera" exclusive_caps=1
+diff --git a/packaging/crownos-base/crownlink/crownlink-camera-modules.conf b/packaging/crownos-base/crownlink/crownlink-camera-modules.conf
+new file mode 100644
+index 0000000..7112690
+--- /dev/null
++++ b/packaging/crownos-base/crownlink/crownlink-camera-modules.conf
+@@ -0,0 +1,3 @@
++# Loads the v4l2loopback device for the phone camera. Without v4l2loopback-dkms
++# or kernel headers the module is not there, and systemd only logs that.
++v4l2loopback
+-- 
+2.56.1
+

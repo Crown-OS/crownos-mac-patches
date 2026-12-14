@@ -1,0 +1,2195 @@
+From f57cd3a2f1a9a8004343caaedc0e4c7bb77119f8 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:00:23 +0000
+Subject: [PATCH] feat(llts-android): build for iOS with a C surface and pushed
+ media
+
+The JNI bridge is now the "jni" feature. The new "capi" feature gives
+the same calls as C functions, declared in include/llts.h, for the iOS
+app. The handle registry moves out of the bridge so both surfaces use
+it.
+
+On iOS the app encodes the camera with VideoToolbox and pushes Annex-B
+units and 48 kHz PCM into a media inbox. The runtime sends them on the
+streams that mediaStart opened. A slot drops delta units until the
+first keyframe, and drops its backlog and asks for a keyframe when the
+link falls behind. The "pushed-media" feature builds this backend on
+the host for tests.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/llts-android/Cargo.toml                |  18 +-
+ crates/llts-android/build.rs                  |   9 +
+ crates/llts-android/include/llts.h            |  75 +++++
+ crates/llts-android/src/bridge/discovery.rs   |   2 +-
+ crates/llts-android/src/bridge/features.rs    |   2 +-
+ crates/llts-android/src/bridge/lifecycle.rs   |   2 +-
+ crates/llts-android/src/bridge/media.rs       |   2 +-
+ crates/llts-android/src/bridge/mod.rs         |   1 -
+ crates/llts-android/src/bridge/pairing.rs     |   2 +-
+ crates/llts-android/src/bridge/signals.rs     |   2 +-
+ crates/llts-android/src/bridge/state.rs       |   2 +-
+ crates/llts-android/src/capi/discovery.rs     |  71 +++++
+ crates/llts-android/src/capi/features.rs      |  87 ++++++
+ crates/llts-android/src/capi/lifecycle.rs     |  49 +++
+ crates/llts-android/src/capi/media.rs         | 125 ++++++++
+ crates/llts-android/src/capi/mod.rs           | 116 ++++++++
+ crates/llts-android/src/capi/pairing.rs       |  78 +++++
+ crates/llts-android/src/capi/signals.rs       |  66 +++++
+ crates/llts-android/src/capi/tests.rs         |  85 ++++++
+ crates/llts-android/src/command/mod.rs        |   9 +
+ crates/llts-android/src/error.rs              |  39 ++-
+ crates/llts-android/src/lib.rs                |   7 +-
+ crates/llts-android/src/media/android/mod.rs  |   6 +-
+ crates/llts-android/src/media/error.rs        |   4 +-
+ crates/llts-android/src/media/mod.rs          |  60 +++-
+ crates/llts-android/src/media/pushed/inbox.rs | 279 ++++++++++++++++++
+ crates/llts-android/src/media/pushed/mod.rs   | 142 +++++++++
+ crates/llts-android/src/media/pushed/tests.rs | 139 +++++++++
+ crates/llts-android/src/media/pushed/voice.rs |  82 +++++
+ crates/llts-android/src/media/unsupported.rs  |   9 +-
+ .../llts-android/src/{bridge => }/registry.rs |  16 +-
+ crates/llts-android/src/runtime/event_loop.rs |   5 +-
+ crates/llts-android/src/runtime/mod.rs        |  16 +
+ crates/llts-android/src/util/mod.rs           |   2 +-
+ 34 files changed, 1570 insertions(+), 39 deletions(-)
+ create mode 100644 crates/llts-android/build.rs
+ create mode 100644 crates/llts-android/include/llts.h
+ create mode 100644 crates/llts-android/src/capi/discovery.rs
+ create mode 100644 crates/llts-android/src/capi/features.rs
+ create mode 100644 crates/llts-android/src/capi/lifecycle.rs
+ create mode 100644 crates/llts-android/src/capi/media.rs
+ create mode 100644 crates/llts-android/src/capi/mod.rs
+ create mode 100644 crates/llts-android/src/capi/pairing.rs
+ create mode 100644 crates/llts-android/src/capi/signals.rs
+ create mode 100644 crates/llts-android/src/capi/tests.rs
+ create mode 100644 crates/llts-android/src/media/pushed/inbox.rs
+ create mode 100644 crates/llts-android/src/media/pushed/mod.rs
+ create mode 100644 crates/llts-android/src/media/pushed/tests.rs
+ create mode 100644 crates/llts-android/src/media/pushed/voice.rs
+ rename crates/llts-android/src/{bridge => }/registry.rs (60%)
+
+diff --git a/crates/llts-android/Cargo.toml b/crates/llts-android/Cargo.toml
+index 6f77daa..db99f69 100644
+--- a/crates/llts-android/Cargo.toml
++++ b/crates/llts-android/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "llts-android"
+-description = "CrownLink for Android: the llts node, driver and hardware media pipelines behind a JNI handle"
++description = "CrownLink for Android and iOS: the llts node, driver and media pipelines behind a JNI or C handle"
+ version.workspace = true
+ edition.workspace = true
+ rust-version.workspace = true
+@@ -10,7 +10,7 @@ publish = false
+ 
+ [lib]
+ name = "llts_android"
+-crate-type = ["cdylib"]
++crate-type = ["cdylib", "staticlib"]
+ 
+ [lints]
+ workspace = true
+@@ -24,7 +24,7 @@ llts-wire = { workspace = true }
+ blake3 = { workspace = true }
+ crossbeam-queue = { workspace = true }
+ data-encoding = { workspace = true }
+-jni = { workspace = true }
++jni = { workspace = true, optional = true }
+ libc = { workspace = true }
+ log = { workspace = true }
+ postcard = { workspace = true }
+@@ -36,8 +36,18 @@ zeroize = { workspace = true }
+ [target.'cfg(target_os = "android")'.dependencies]
+ android_logger = { workspace = true }
+ ndk = { workspace = true, features = ["media", "audio", "nativewindow", "api-level-29"] }
++
++# Opus encodes the microphone on Android (AAudio capture) and on iOS (PCM pushed from Swift).
++[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+ opus = { workspace = true, optional = true }
+ 
+ [features]
+-default = ["opus"]
++default = ["opus", "jni"]
+ opus = ["dep:opus"]
++# The JNI surface of com.crownos.link.llts.Llts, for the Android app.
++jni = ["dep:jni"]
++# The C surface in include/llts.h, for the iOS app (built as a staticlib).
++capi = []
++# The iOS media backend, where the app encodes and pushes access units and PCM in. On by itself
++# for target_os = "ios"; this feature builds it on a host for tests.
++pushed-media = []
+diff --git a/crates/llts-android/build.rs b/crates/llts-android/build.rs
+new file mode 100644
+index 0000000..ba6bbba
+--- /dev/null
++++ b/crates/llts-android/build.rs
+@@ -0,0 +1,9 @@
++//! `llts_pushed` selects the media backend the app feeds by pushing encoded units in: iOS, or a
++//! host build with the `pushed-media` feature for its tests.
++fn main() {
++    println!("cargo::rustc-check-cfg=cfg(llts_pushed)");
++    let ios = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "ios");
++    if ios || std::env::var_os("CARGO_FEATURE_PUSHED_MEDIA").is_some() {
++        println!("cargo::rustc-cfg=llts_pushed");
++    }
++}
+diff --git a/crates/llts-android/include/llts.h b/crates/llts-android/include/llts.h
+new file mode 100644
+index 0000000..d8921af
+--- /dev/null
++++ b/crates/llts-android/include/llts.h
+@@ -0,0 +1,75 @@
++/*
++ * CrownLink for iOS: the C surface of the llts runtime (crate llts-android, feature "capi").
++ *
++ * A call that can fail returns LLTS_OK or LLTS_ERROR. After LLTS_ERROR, llts_last_error()
++ * gives the reason on the same thread. Strings go in as NUL-terminated UTF-8. A string that
++ * comes out belongs to the caller: free it with llts_string_free(). Events are JSON objects
++ * with a "type" field, the same events that the Android app reads.
++ *
++ * Camera and microphone: a "mediaStart" event with role "Encoder" names the peer and the
++ * stream index. Push Annex-B access units with llts_push_video() and 48 kHz mono PCM with
++ * llts_push_audio() until a "mediaStop" event for that stream.
++ */
++#ifndef LLTS_H
++#define LLTS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LLTS_OK 0
++#define LLTS_ERROR (-1)
++
++/* Lifecycle */
++int64_t llts_start(const char *config_json, const char *files_dir); /* 0 on failure */
++int32_t llts_stop(int64_t handle);
++char *llts_next_event(int64_t handle); /* blocks; NULL after llts_stop */
++
++/* Errors and memory */
++char *llts_last_error(void);
++void llts_string_free(char *text);
++void llts_bytes_free(uint8_t *bytes, size_t len);
++
++/* Pairing */
++int32_t llts_scan_qr(int64_t handle, const char *uri);
++int32_t llts_begin_pairing(int64_t handle, int32_t seconds);
++int32_t llts_cancel_pairing(int64_t handle);
++int32_t llts_pair_nearby(int64_t handle, const char *address);
++int32_t llts_confirm_pairing(int64_t handle, const char *peer_hex, bool accept);
++int32_t llts_forget(int64_t handle, const char *peer_hex);
++
++/* Features and commands */
++int32_t llts_set_feature(int64_t handle, const char *peer_hex, const char *feature, bool enabled);
++int32_t llts_start_feature(int64_t handle, const char *peer_hex, const char *request_json);
++int32_t llts_stop_feature(int64_t handle, const char *peer_hex, const char *feature);
++int32_t llts_send_command(int64_t handle, const char *peer_hex, const char *command_json);
++
++/* Discovery */
++int32_t llts_presence(int64_t handle, const uint8_t *beacon, size_t beacon_len,
++                      const char *addresses_json, bool seen);
++int32_t llts_network_changed(int64_t handle, const char *addresses_json);
++uint8_t *llts_advertisements(int64_t handle, size_t *len); /* free with llts_bytes_free */
++
++/* State (clipboard, battery, ...), signals and input */
++int32_t llts_publish_state_json(int64_t handle, const char *topic, const char *json);
++int32_t llts_send_signal(int64_t handle, const char *peer_hex, const char *kind,
++                         const char *body_json);
++int32_t llts_send_input(int64_t handle, const char *peer_hex, const char *moment_json);
++
++/* Camera and microphone */
++int32_t llts_push_video(int64_t handle, const char *peer_hex, uint8_t index,
++                        const uint8_t *bytes, size_t len, uint64_t presented_us, bool keyframe);
++int32_t llts_push_audio(int64_t handle, const char *peer_hex, uint8_t index,
++                        const int16_t *samples, size_t count);
++int32_t llts_take_keyframe_request(int64_t handle, const char *peer_hex, uint8_t index);
++uint32_t llts_video_bitrate_kbps(int64_t handle, const char *peer_hex, uint8_t index);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* LLTS_H */
+diff --git a/crates/llts-android/src/bridge/discovery.rs b/crates/llts-android/src/bridge/discovery.rs
+index a0385b4..8dc73bb 100644
+--- a/crates/llts-android/src/bridge/discovery.rs
++++ b/crates/llts-android/src/bridge/discovery.rs
+@@ -2,11 +2,11 @@ use jni::EnvUnowned;
+ use jni::objects::{JByteArray, JClass, JString};
+ use jni::sys::{jboolean, jlong};
+ 
+-use super::registry::instance;
+ use super::run;
+ use crate::command::{
+     Command, NodeCommand, parse_beacon, parse_ip_addresses, parse_socket_addresses,
+ };
++use crate::registry::instance;
+ 
+ /// A beacon Kotlin's BLE scanner or NSD browser saw appear (`seen`) or disappear, with the
+ /// `"host:port"` addresses it can be dialled at as a JSON array (empty for BLE).
+diff --git a/crates/llts-android/src/bridge/features.rs b/crates/llts-android/src/bridge/features.rs
+index da0f9a5..aa20445 100644
+--- a/crates/llts-android/src/bridge/features.rs
++++ b/crates/llts-android/src/bridge/features.rs
+@@ -2,11 +2,11 @@ use jni::EnvUnowned;
+ use jni::objects::{JClass, JString};
+ use jni::sys::{jboolean, jlong};
+ 
+-use super::registry::instance;
+ use super::run;
+ use crate::command::{
+     Command, NodeCommand, parse_feature, parse_feature_request, parse_peer_command,
+ };
++use crate::registry::instance;
+ use crate::util::device_hex::parse_device_hex;
+ 
+ /// Allows or forbids `feature` (a `Feature` variant name) with `peer`.
+diff --git a/crates/llts-android/src/bridge/lifecycle.rs b/crates/llts-android/src/bridge/lifecycle.rs
+index 4da603d..5c74bd9 100644
+--- a/crates/llts-android/src/bridge/lifecycle.rs
++++ b/crates/llts-android/src/bridge/lifecycle.rs
+@@ -4,9 +4,9 @@ use jni::EnvUnowned;
+ use jni::objects::{JClass, JString};
+ use jni::sys::jlong;
+ 
+-use super::registry::{instance, register, unregister};
+ use super::run;
+ use crate::config::StartConfig;
++use crate::registry::{instance, register, unregister};
+ use crate::runtime::Instance;
+ 
+ /// Starts a runtime from a JSON [`StartConfig`], keeping its identity and trust store under
+diff --git a/crates/llts-android/src/bridge/media.rs b/crates/llts-android/src/bridge/media.rs
+index 2c76a98..335ce9f 100644
+--- a/crates/llts-android/src/bridge/media.rs
++++ b/crates/llts-android/src/bridge/media.rs
+@@ -3,12 +3,12 @@ use jni::objects::{JClass, JObject, JString};
+ use jni::sys::{jint, jlong};
+ use llts_node::MediaRole;
+ 
+-use super::registry::instance;
+ use super::run;
+ use crate::command::Command;
+ use crate::error::BridgeError;
+ use crate::input_json::parse_input_moment;
+ use crate::media::Surface;
++use crate::registry::instance;
+ use crate::util::device_hex::parse_device_hex;
+ 
+ /// Creates the input `Surface` for the encoder of video stream `index` to `peer`, which a
+diff --git a/crates/llts-android/src/bridge/mod.rs b/crates/llts-android/src/bridge/mod.rs
+index b2849dc..78577bc 100644
+--- a/crates/llts-android/src/bridge/mod.rs
++++ b/crates/llts-android/src/bridge/mod.rs
+@@ -11,7 +11,6 @@ pub mod lifecycle;
+ pub mod media;
+ pub mod pairing;
+ mod policy;
+-mod registry;
+ pub mod signals;
+ pub mod state;
+ 
+diff --git a/crates/llts-android/src/bridge/pairing.rs b/crates/llts-android/src/bridge/pairing.rs
+index 4ad4f9e..279b151 100644
+--- a/crates/llts-android/src/bridge/pairing.rs
++++ b/crates/llts-android/src/bridge/pairing.rs
+@@ -5,9 +5,9 @@ use jni::EnvUnowned;
+ use jni::objects::{JClass, JString};
+ use jni::sys::{jboolean, jint, jlong};
+ 
+-use super::registry::instance;
+ use super::run;
+ use crate::command::{Command, NodeCommand};
++use crate::registry::instance;
+ use crate::util::device_hex::parse_device_hex;
+ 
+ /// Pairs with the device whose QR offer the camera read.
+diff --git a/crates/llts-android/src/bridge/signals.rs b/crates/llts-android/src/bridge/signals.rs
+index ede9fe1..32c1a89 100644
+--- a/crates/llts-android/src/bridge/signals.rs
++++ b/crates/llts-android/src/bridge/signals.rs
+@@ -2,8 +2,8 @@ use jni::EnvUnowned;
+ use jni::objects::{JClass, JString};
+ use jni::sys::{jboolean, jlong};
+ 
+-use super::registry::instance;
+ use super::run;
++use crate::registry::instance;
+ use crate::signal_json::encode_signal;
+ use crate::util::device_hex::parse_device_hex;
+ 
+diff --git a/crates/llts-android/src/bridge/state.rs b/crates/llts-android/src/bridge/state.rs
+index 4c45d59..9b08df2 100644
+--- a/crates/llts-android/src/bridge/state.rs
++++ b/crates/llts-android/src/bridge/state.rs
+@@ -2,9 +2,9 @@ use jni::EnvUnowned;
+ use jni::objects::{JClass, JString};
+ use jni::sys::jlong;
+ 
+-use super::registry::instance;
+ use super::run;
+ use crate::command::{Command, parse_topic};
++use crate::registry::instance;
+ use crate::state_json::encode_document;
+ 
+ /// Publishes this device's document for `topic` (a `Topic` variant name) from the JSON shape
+diff --git a/crates/llts-android/src/capi/discovery.rs b/crates/llts-android/src/capi/discovery.rs
+new file mode 100644
+index 0000000..d8584aa
+--- /dev/null
++++ b/crates/llts-android/src/capi/discovery.rs
+@@ -0,0 +1,71 @@
++use std::ffi::c_char;
++
++use super::{run, status, text};
++use crate::command::{
++    Command, NodeCommand, parse_beacon, parse_ip_addresses, parse_socket_addresses,
++};
++use crate::registry::instance;
++
++/// Tells the node that a beacon was seen (or lost) at the JSON list of socket addresses.
++///
++/// # Safety
++/// `beacon` points to `beacon_len` readable bytes. `addresses_json` is a NUL-terminated UTF-8
++/// string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_presence(
++    handle: i64,
++    beacon: *const u8,
++    beacon_len: usize,
++    addresses_json: *const c_char,
++    seen: bool,
++) -> i32 {
++    status(|| {
++        let bytes = if beacon.is_null() {
++            &[][..]
++        } else {
++            // SAFETY: the caller passes `beacon_len` readable bytes at `beacon`.
++            unsafe { std::slice::from_raw_parts(beacon, beacon_len) }
++        };
++        let beacon = parse_beacon(bytes)?;
++        // SAFETY: the caller passes a NUL-terminated string.
++        let addresses = parse_socket_addresses(unsafe { text(addresses_json) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::Presence {
++            beacon,
++            addresses,
++            seen,
++        }))
++    })
++}
++
++/// Gives the node this device's addresses after a network change, as a JSON list.
++///
++/// # Safety
++/// `addresses_json` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_network_changed(handle: i64, addresses_json: *const c_char) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let addresses = parse_ip_addresses(unsafe { text(addresses_json) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::NetworkChanged { addresses }))
++    })
++}
++
++/// The beacons this device advertises now. Writes their length to `len` and returns them, or
++/// null when there are none. Free them with `llts_bytes_free`.
++///
++/// # Safety
++/// `len` points to a writable `size_t`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_advertisements(handle: i64, len: *mut usize) -> *mut u8 {
++    run(std::ptr::null_mut(), || {
++        let encoded = instance(handle)?.advertisements();
++        if !len.is_null() {
++            // SAFETY: the caller passes a writable `size_t`.
++            unsafe { len.write(encoded.len()) };
++        }
++        if encoded.is_empty() {
++            return Ok(std::ptr::null_mut());
++        }
++        Ok(Box::into_raw(encoded.into_boxed_slice()).cast::<u8>())
++    })
++}
+diff --git a/crates/llts-android/src/capi/features.rs b/crates/llts-android/src/capi/features.rs
+new file mode 100644
+index 0000000..a9c1af1
+--- /dev/null
++++ b/crates/llts-android/src/capi/features.rs
+@@ -0,0 +1,87 @@
++use std::ffi::c_char;
++
++use super::{peer, status, text};
++use crate::command::{
++    Command, NodeCommand, parse_feature, parse_feature_request, parse_peer_command,
++};
++use crate::registry::instance;
++
++/// Allows or forbids `feature`, the name of a `Feature` variant, with a peer.
++///
++/// # Safety
++/// `peer_hex` and `feature` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_set_feature(
++    handle: i64,
++    peer_hex: *const c_char,
++    feature: *const c_char,
++    enabled: bool,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let feature = parse_feature(unsafe { text(feature) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::SetFeature {
++            peer,
++            feature,
++            enabled,
++        }))
++    })
++}
++
++/// Starts a media feature with a peer from its JSON request, for example `{"Camera":{…}}`.
++///
++/// # Safety
++/// `peer_hex` and `request_json` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_start_feature(
++    handle: i64,
++    peer_hex: *const c_char,
++    request_json: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let request = parse_feature_request(unsafe { text(request_json) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::StartFeature { peer, request }))
++    })
++}
++
++/// # Safety
++/// `peer_hex` and `feature` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_stop_feature(
++    handle: i64,
++    peer_hex: *const c_char,
++    feature: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let feature = parse_feature(unsafe { text(feature) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::StopFeature { peer, feature }))
++    })
++}
++
++/// Sends a peer a command to do, for example `{"Media":"Pause"}`, in the shape that
++/// `remoteCommand` events have.
++///
++/// # Safety
++/// `peer_hex` and `command_json` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_send_command(
++    handle: i64,
++    peer_hex: *const c_char,
++    command_json: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let command = parse_peer_command(unsafe { text(command_json) }?)?;
++        instance(handle)?.send(Command::Node(NodeCommand::Send { peer, command }))
++    })
++}
+diff --git a/crates/llts-android/src/capi/lifecycle.rs b/crates/llts-android/src/capi/lifecycle.rs
+new file mode 100644
+index 0000000..c34d824
+--- /dev/null
++++ b/crates/llts-android/src/capi/lifecycle.rs
+@@ -0,0 +1,49 @@
++use std::ffi::c_char;
++use std::path::PathBuf;
++
++use super::{give, run, status, text};
++use crate::config::StartConfig;
++use crate::registry::{instance, register, unregister};
++use crate::runtime::Instance;
++
++/// Starts a runtime from a JSON `StartConfig` and keeps its identity and trust store under
++/// `files_dir`. Returns its handle, or 0 on failure.
++///
++/// # Safety
++/// Both arguments are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_start(config_json: *const c_char, files_dir: *const c_char) -> i64 {
++    run(0, || {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let config = StartConfig::parse(unsafe { text(config_json) }?)?;
++        // SAFETY: as above.
++        let files_dir = PathBuf::from(unsafe { text(files_dir) }?);
++        Ok(register(Instance::start(&config, &files_dir)?))
++    })
++}
++
++/// Stops the runtime and waits for its thread. A `llts_next_event` that waits on this handle
++/// then returns null. After this call, the handle names nothing.
++#[unsafe(no_mangle)]
++pub extern "C" fn llts_stop(handle: i64) -> i32 {
++    status(|| {
++        if let Some(instance) = unregister(handle) {
++            instance.stop();
++        }
++        Ok(())
++    })
++}
++
++/// Waits until the runtime has an event and returns it as JSON. Returns null when the runtime
++/// has stopped. Call it from one dedicated thread, and free the result with `llts_string_free`.
++#[unsafe(no_mangle)]
++pub extern "C" fn llts_next_event(handle: i64) -> *mut c_char {
++    run(std::ptr::null_mut(), || {
++        let Ok(instance) = instance(handle) else {
++            return Ok(std::ptr::null_mut());
++        };
++        Ok(instance
++            .next_event()
++            .map_or(std::ptr::null_mut(), |event| give(&event)))
++    })
++}
+diff --git a/crates/llts-android/src/capi/media.rs b/crates/llts-android/src/capi/media.rs
+new file mode 100644
+index 0000000..e99733f
+--- /dev/null
++++ b/crates/llts-android/src/capi/media.rs
+@@ -0,0 +1,125 @@
++//! Camera and microphone pushes from the iOS app, after a `mediaStart` event with the `Encoder`
++//! role named the peer and the stream index.
++
++use std::ffi::c_char;
++use std::time::Duration;
++
++use super::{peer, run, status};
++use crate::registry::instance;
++
++/// Pushes one Annex-B access unit of video stream `index`. A keyframe unit has its parameter
++/// sets in front of it. `presented_us` is the capture time in microseconds.
++///
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string, and `bytes` points to `len` readable bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_push_video(
++    handle: i64,
++    peer_hex: *const c_char,
++    index: u8,
++    bytes: *const u8,
++    len: usize,
++    presented_us: u64,
++    keyframe: bool,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: the caller passes `len` readable bytes at `bytes`.
++        let unit = unsafe { borrowed(bytes, len) };
++        instance(handle)?.media().push_video(
++            peer,
++            index,
++            unit,
++            Duration::from_micros(presented_us),
++            keyframe,
++        )?;
++        Ok(())
++    })
++}
++
++/// Pushes 48 kHz mono 16-bit PCM of audio stream `index`, in bursts of any length.
++///
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string, and `samples` points to `count` readable
++/// samples.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_push_audio(
++    handle: i64,
++    peer_hex: *const c_char,
++    index: u8,
++    samples: *const i16,
++    count: usize,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: the caller passes `count` readable samples at `samples`.
++        let pcm = unsafe { borrowed(samples, count) };
++        instance(handle)?.media().push_audio(peer, index, pcm)?;
++        Ok(())
++    })
++}
++
++/// Returns 1 when the encoder of video stream `index` must make a keyframe now, 0 when not,
++/// and -1 on failure. The read clears the request.
++///
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_take_keyframe_request(
++    handle: i64,
++    peer_hex: *const c_char,
++    index: u8,
++) -> i32 {
++    run(-1, || {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        Ok(i32::from(
++            instance(handle)?.media().take_keyframe_request(peer, index),
++        ))
++    })
++}
++
++/// The bitrate in kilobits per second that the link can carry for video stream `index`, or 0
++/// when the stream is not running.
++///
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_video_bitrate_kbps(
++    handle: i64,
++    peer_hex: *const c_char,
++    index: u8,
++) -> u32 {
++    run(0, || {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        Ok(instance(handle)?
++            .media()
++            .bitrate_kbps(peer, index)
++            .unwrap_or(0))
++    })
++}
++
++/// # Safety
++/// `items` is null with `count` 0, or points to `count` readable items.
++const unsafe fn borrowed<'call, T>(items: *const T, count: usize) -> &'call [T] {
++    if items.is_null() || count == 0 {
++        return &[];
++    }
++    // SAFETY: not null, and the caller passes `count` readable items.
++    unsafe { std::slice::from_raw_parts(items, count) }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_empty_or_null_buffer_reads_as_empty() {
++        // SAFETY: a null pointer with any count reads as empty.
++        let empty: &[u8] = unsafe { borrowed(std::ptr::null(), 5) };
++        assert!(empty.is_empty());
++    }
++}
+diff --git a/crates/llts-android/src/capi/mod.rs b/crates/llts-android/src/capi/mod.rs
+new file mode 100644
+index 0000000..a2c561b
+--- /dev/null
++++ b/crates/llts-android/src/capi/mod.rs
+@@ -0,0 +1,116 @@
++//! The C surface of the runtime, for the iOS app. `include/llts.h` declares it.
++//!
++//! The calls are the same as the JNI calls of `com.crownos.link.llts.Llts`. A call that can fail
++//! returns 0 on success and -1 on failure; `llts_last_error` then gives the reason on the same
++//! thread. Handles are keys into a registry, not pointers, so a stale handle is an error and not
++//! a crash. Strings go in as NUL-terminated UTF-8. A string that comes out belongs to the caller,
++//! who frees it with `llts_string_free`. A panic stops at this surface and becomes an error.
++
++pub mod discovery;
++pub mod features;
++pub mod lifecycle;
++#[cfg(llts_pushed)]
++pub mod media;
++pub mod pairing;
++pub mod signals;
++#[cfg(test)]
++mod tests;
++
++use std::cell::RefCell;
++use std::ffi::{CStr, CString, c_char};
++use std::panic::{AssertUnwindSafe, catch_unwind};
++
++use llts_signaling::device::DeviceId;
++
++use crate::error::{BridgeError, describe};
++use crate::util::device_hex::parse_device_hex;
++
++pub const LLTS_OK: i32 = 0;
++pub const LLTS_ERROR: i32 = -1;
++
++thread_local! {
++    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
++}
++
++/// Runs one call. An error or a panic is kept for `llts_last_error`, and the call returns
++/// `failed`.
++fn run<T>(failed: T, body: impl FnOnce() -> Result<T, BridgeError>) -> T {
++    let message = match catch_unwind(AssertUnwindSafe(body)) {
++        Ok(Ok(value)) => return value,
++        Ok(Err(error)) => describe(&error),
++        Err(_) => "the llts runtime panicked".to_owned(),
++    };
++    let message = CString::new(message.replace('\0', " ")).unwrap_or_default();
++    LAST_ERROR.with(|last| *last.borrow_mut() = Some(message));
++    failed
++}
++
++/// Runs a call that returns nothing but success or failure.
++fn status(body: impl FnOnce() -> Result<(), BridgeError>) -> i32 {
++    run(LLTS_ERROR, || body().map(|()| LLTS_OK))
++}
++
++/// Borrows a NUL-terminated UTF-8 argument.
++///
++/// # Safety
++/// `text` is null or points to a NUL-terminated string that stays valid during the call.
++unsafe fn text<'call>(text: *const c_char) -> Result<&'call str, BridgeError> {
++    if text.is_null() {
++        return Err(BridgeError::CString);
++    }
++    // SAFETY: not null, and the caller keeps it valid and NUL-terminated for the call.
++    unsafe { CStr::from_ptr(text) }
++        .to_str()
++        .map_err(|_| BridgeError::CString)
++}
++
++/// Parses a peer's device id from its hex text.
++///
++/// # Safety
++/// As for [`text`].
++unsafe fn peer(hex: *const c_char) -> Result<DeviceId, BridgeError> {
++    // SAFETY: the caller's contract is the same as `text`'s.
++    parse_device_hex(unsafe { text(hex) }?)
++}
++
++/// Gives a string to the caller, who frees it with `llts_string_free`.
++fn give(text: &str) -> *mut c_char {
++    CString::new(text.replace('\0', " "))
++        .map(CString::into_raw)
++        .unwrap_or(std::ptr::null_mut())
++}
++
++/// The reason the last failed call on this thread failed, or null. Free it with
++/// `llts_string_free`.
++#[unsafe(no_mangle)]
++pub extern "C" fn llts_last_error() -> *mut c_char {
++    LAST_ERROR.with(|last| {
++        last.borrow_mut()
++            .take()
++            .map_or(std::ptr::null_mut(), CString::into_raw)
++    })
++}
++
++/// Frees a string that a `llts_*` call returned. Null does nothing.
++///
++/// # Safety
++/// `text` is null or a string from this library that was not freed before.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_string_free(text: *mut c_char) {
++    if !text.is_null() {
++        // SAFETY: the caller gives back a pointer that `CString::into_raw` made, once.
++        drop(unsafe { CString::from_raw(text) });
++    }
++}
++
++/// Frees bytes that `llts_advertisements` returned. Null does nothing.
++///
++/// # Safety
++/// `bytes` and `len` are exactly what `llts_advertisements` returned, not freed before.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_bytes_free(bytes: *mut u8, len: usize) {
++    if !bytes.is_null() {
++        // SAFETY: `llts_advertisements` made this from a boxed slice of `len` bytes.
++        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, len)) });
++    }
++}
+diff --git a/crates/llts-android/src/capi/pairing.rs b/crates/llts-android/src/capi/pairing.rs
+new file mode 100644
+index 0000000..2e2159c
+--- /dev/null
++++ b/crates/llts-android/src/capi/pairing.rs
+@@ -0,0 +1,78 @@
++use std::ffi::c_char;
++use std::net::SocketAddr;
++use std::time::Duration;
++
++use super::{peer, status, text};
++use crate::command::{Command, NodeCommand};
++use crate::registry::instance;
++
++/// Pairs with the computer whose pairing QR code says `uri`.
++///
++/// # Safety
++/// `uri` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_scan_qr(handle: i64, uri: *const c_char) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let uri = unsafe { text(uri) }?.to_owned();
++        instance(handle)?.send(Command::Node(NodeCommand::PairWithQr { uri }))
++    })
++}
++
++/// Lets nearby devices pair for `seconds`, or until cancelled when `seconds` is 0 or less.
++#[unsafe(no_mangle)]
++pub extern "C" fn llts_begin_pairing(handle: i64, seconds: i32) -> i32 {
++    status(|| {
++        let duration = u64::try_from(seconds)
++            .ok()
++            .filter(|seconds| *seconds > 0)
++            .map(Duration::from_secs);
++        instance(handle)?.send(Command::Node(NodeCommand::BeginPairing { duration }))
++    })
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn llts_cancel_pairing(handle: i64) -> i32 {
++    status(|| instance(handle)?.send(Command::Node(NodeCommand::CancelPairing)))
++}
++
++/// Starts pairing with the nearby device at `address`, such as "172.20.10.2:47470".
++///
++/// # Safety
++/// `address` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_pair_nearby(handle: i64, address: *const c_char) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let address: SocketAddr = unsafe { text(address) }?.parse()?;
++        instance(handle)?.send(Command::Node(NodeCommand::PairNearby { address }))
++    })
++}
++
++/// Answers a pairing request after the person compared the code on both screens.
++///
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_confirm_pairing(
++    handle: i64,
++    peer_hex: *const c_char,
++    accept: bool,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        instance(handle)?.send(Command::Node(NodeCommand::ConfirmPairing { peer, accept }))
++    })
++}
++
++/// # Safety
++/// `peer_hex` is a NUL-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_forget(handle: i64, peer_hex: *const c_char) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes a NUL-terminated string.
++        let peer = unsafe { peer(peer_hex) }?;
++        instance(handle)?.send(Command::Node(NodeCommand::Forget { peer }))
++    })
++}
+diff --git a/crates/llts-android/src/capi/signals.rs b/crates/llts-android/src/capi/signals.rs
+new file mode 100644
+index 0000000..8040f7e
+--- /dev/null
++++ b/crates/llts-android/src/capi/signals.rs
+@@ -0,0 +1,66 @@
++use std::ffi::c_char;
++
++use super::{peer, status, text};
++use crate::command::{Command, parse_topic};
++use crate::input_json::parse_input_moment;
++use crate::registry::instance;
++use crate::signal_json::encode_signal;
++use crate::state_json::encode_document;
++
++/// Publishes this device's state document of `topic`, for example the clipboard.
++///
++/// # Safety
++/// `topic` and `json` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_publish_state_json(
++    handle: i64,
++    topic: *const c_char,
++    json: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let topic = parse_topic(unsafe { text(topic) }?)?;
++        // SAFETY: as above.
++        let document = encode_document(topic, unsafe { text(json) }?)?;
++        instance(handle)?.send(Command::PublishState { topic, document })
++    })
++}
++
++/// Sends a peer one application signal of `kind` with its JSON body.
++///
++/// # Safety
++/// `peer_hex`, `kind` and `body_json` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_send_signal(
++    handle: i64,
++    peer_hex: *const c_char,
++    kind: *const c_char,
++    body_json: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let message = encode_signal(unsafe { text(kind) }?, unsafe { text(body_json) }?)?;
++        instance(handle)?.send_application(peer, message)
++    })
++}
++
++/// Sends a peer one moment of input, `{"timeMs": …, "events": [...]}`.
++///
++/// # Safety
++/// `peer_hex` and `moment_json` are NUL-terminated UTF-8 strings.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn llts_send_input(
++    handle: i64,
++    peer_hex: *const c_char,
++    moment_json: *const c_char,
++) -> i32 {
++    status(|| {
++        // SAFETY: the caller passes NUL-terminated strings.
++        let peer = unsafe { peer(peer_hex) }?;
++        // SAFETY: as above.
++        let batch = parse_input_moment(unsafe { text(moment_json) }?)?;
++        instance(handle)?.send(Command::SendInput { peer, batch })
++    })
++}
+diff --git a/crates/llts-android/src/capi/tests.rs b/crates/llts-android/src/capi/tests.rs
+new file mode 100644
+index 0000000..9c1bb60
+--- /dev/null
++++ b/crates/llts-android/src/capi/tests.rs
+@@ -0,0 +1,85 @@
++#![allow(
++    clippy::panic,
++    reason = "a test that fails a precondition should fail loudly"
++)]
++
++use std::ffi::{CStr, CString, c_char};
++
++use super::lifecycle::{llts_next_event, llts_start, llts_stop};
++use super::{LLTS_ERROR, LLTS_OK, llts_last_error, llts_string_free};
++
++fn owned(text: *mut c_char) -> Option<String> {
++    if text.is_null() {
++        return None;
++    }
++    // SAFETY: a non-null string from this library, freed once right after the copy.
++    let copy = unsafe { CStr::from_ptr(text) }
++        .to_string_lossy()
++        .into_owned();
++    // SAFETY: as above.
++    unsafe { llts_string_free(text) };
++    Some(copy)
++}
++
++fn c(text: &str) -> CString {
++    let Ok(text) = CString::new(text) else {
++        panic!("a NUL in a test string");
++    };
++    text
++}
++
++fn started() -> (i64, std::path::PathBuf) {
++    let directory = std::env::temp_dir().join(format!("llts-capi-{}", std::process::id()));
++    let config = c(r#"{"name":"iPhone","port":0}"#);
++    let files = c(&directory.to_string_lossy());
++    // SAFETY: both are NUL-terminated strings that live through the call.
++    let handle = unsafe { llts_start(config.as_ptr(), files.as_ptr()) };
++    assert_ne!(
++        handle,
++        0,
++        "llts_start failed: {:?}",
++        owned(llts_last_error())
++    );
++    (handle, directory)
++}
++
++#[test]
++fn a_runtime_starts_reports_ready_and_stops_through_the_c_surface() {
++    let (handle, directory) = started();
++    let Some(first) = owned(llts_next_event(handle)) else {
++        panic!("no first event");
++    };
++    assert!(first.contains(r#""type":"ready""#), "{first}");
++    assert_eq!(llts_stop(handle), LLTS_OK);
++    assert_eq!(owned(llts_next_event(handle)), None);
++    let _ = std::fs::remove_dir_all(directory);
++}
++
++#[test]
++fn a_bad_argument_fails_with_a_reason_on_this_thread() {
++    // SAFETY: a null config is the mistake under test; the call must refuse it.
++    let handle = unsafe { llts_start(std::ptr::null(), std::ptr::null()) };
++    assert_eq!(handle, 0);
++    let Some(reason) = owned(llts_last_error()) else {
++        panic!("no reason for the failure");
++    };
++    assert!(reason.contains("null or not UTF-8"), "{reason}");
++    assert_eq!(owned(llts_last_error()), None, "a reason is read once");
++}
++
++#[cfg(llts_pushed)]
++#[test]
++fn a_push_to_a_stream_that_never_started_is_refused() {
++    use super::media::llts_push_video;
++
++    let (handle, directory) = started();
++    let peer = c(&"07".repeat(32));
++    let unit = [0u8, 0, 0, 1, 0x65];
++    // SAFETY: the peer string and the unit live through the call.
++    let status =
++        unsafe { llts_push_video(handle, peer.as_ptr(), 2, unit.as_ptr(), unit.len(), 0, true) };
++    assert_eq!(status, LLTS_ERROR);
++    assert!(owned(llts_last_error()).is_some_and(|reason| reason.contains("stream 2")));
++    assert_eq!(llts_stop(handle), LLTS_OK);
++    let _ = std::fs::remove_dir_all(directory);
++}
+diff --git a/crates/llts-android/src/command/mod.rs b/crates/llts-android/src/command/mod.rs
+index 4ee17b8..090d790 100644
+--- a/crates/llts-android/src/command/mod.rs
++++ b/crates/llts-android/src/command/mod.rs
+@@ -15,6 +15,7 @@ use llts_signaling::discovery::Beacon;
+ use llts_signaling::state::Topic;
+ 
+ pub(crate) use feature_request::FeatureRequestJson;
++#[cfg(any(feature = "jni", feature = "capi"))]
+ pub(crate) use parse::{
+     parse_beacon, parse_feature, parse_feature_request, parse_ip_addresses, parse_peer_command,
+     parse_socket_addresses, parse_topic,
+@@ -45,12 +46,20 @@ pub(crate) enum Command {
+         peer: DeviceId,
+         batch: Vec<u8>,
+     },
++    #[cfg_attr(
++        not(feature = "jni"),
++        expect(dead_code, reason = "only the JNI surface hands over surfaces")
++    )]
+     AttachSurface {
+         peer: DeviceId,
+         index: u8,
+         role: MediaRole,
+         surface: Surface,
+     },
++    #[cfg_attr(
++        not(feature = "jni"),
++        expect(dead_code, reason = "only the JNI surface hands over surfaces")
++    )]
+     DetachSurface {
+         peer: DeviceId,
+         index: u8,
+diff --git a/crates/llts-android/src/error.rs b/crates/llts-android/src/error.rs
+index 25aa774..9d72064 100644
+--- a/crates/llts-android/src/error.rs
++++ b/crates/llts-android/src/error.rs
+@@ -23,6 +23,13 @@ pub(crate) enum BridgeError {
+     DeviceId,
+ 
+     #[error("{0} is not a stream index")]
++    #[cfg_attr(
++        not(feature = "jni"),
++        expect(
++            dead_code,
++            reason = "only the JNI surface takes a stream index as an int"
++        )
++    )]
+     StreamIndex(i32),
+ 
+     #[error("the socket address is malformed")]
+@@ -40,6 +47,15 @@ pub(crate) enum BridgeError {
+     #[error("the llts runtime is not running")]
+     NotRunning,
+ 
++    #[cfg(feature = "capi")]
++    #[error("a string argument is null or not UTF-8")]
++    CString,
++
++    #[cfg(llts_pushed)]
++    #[error("the app pushed media the runtime cannot take")]
++    Push(#[from] crate::media::PushError),
++
++    #[cfg(feature = "jni")]
+     #[error("the Java call failed")]
+     Jni(#[from] jni::errors::Error),
+ 
+@@ -93,6 +109,13 @@ impl BridgeError {
+     }
+ 
+     /// Whether the caller passed something malformed, as opposed to the runtime failing.
++    #[cfg_attr(
++        not(any(feature = "jni", test)),
++        expect(
++            dead_code,
++            reason = "the JNI surface picks its exception class with it"
++        )
++    )]
+     pub(crate) const fn is_caller_mistake(&self) -> bool {
+         matches!(
+             self,
+@@ -107,7 +130,21 @@ impl BridgeError {
+                 | Self::InvalidSignal { .. }
+                 | Self::SignalTooLarge { .. }
+                 | Self::MalformedDocument { .. }
+-        )
++        ) || self.is_c_caller_mistake()
++    }
++
++    #[cfg(feature = "capi")]
++    const fn is_c_caller_mistake(&self) -> bool {
++        matches!(self, Self::CString)
++    }
++
++    #[cfg(not(feature = "capi"))]
++    #[expect(
++        clippy::unused_self,
++        reason = "only the C surface has its own caller mistakes"
++    )]
++    const fn is_c_caller_mistake(&self) -> bool {
++        false
+     }
+ }
+ 
+diff --git a/crates/llts-android/src/lib.rs b/crates/llts-android/src/lib.rs
+index 9036d07..c3f2b24 100644
+--- a/crates/llts-android/src/lib.rs
++++ b/crates/llts-android/src/lib.rs
+@@ -1,4 +1,4 @@
+-//! CrownLink for Android.
++//! CrownLink for Android and iOS.
+ //!
+ //! Kotlin owns the platform: permissions, BLE scanning and advertising, NSD, MediaProjection and
+ //! the views. This owns the protocol: one runtime thread drives the llts [`Driver`] and the
+@@ -9,13 +9,18 @@
+ //! [`Driver`]: llts_transport::session::Driver
+ //! [`Node`]: llts_node::Node
+ 
++#[cfg(feature = "jni")]
+ pub mod bridge;
++#[cfg(feature = "capi")]
++pub mod capi;
+ mod command;
+ mod config;
+ mod error;
+ mod event_json;
+ mod input_json;
+ mod media;
++#[cfg(any(feature = "jni", feature = "capi"))]
++mod registry;
+ mod runtime;
+ mod signal_json;
+ mod state_json;
+diff --git a/crates/llts-android/src/media/android/mod.rs b/crates/llts-android/src/media/android/mod.rs
+index a220efc..994005b 100644
+--- a/crates/llts-android/src/media/android/mod.rs
++++ b/crates/llts-android/src/media/android/mod.rs
+@@ -46,6 +46,10 @@ impl StreamSpec {
+     }
+ }
+ 
++/// Android's pipelines take their frames from `MediaCodec` and AAudio; nothing is pushed in.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct MediaInbox {}
++
+ /// Every pipeline this device runs, by peer and stream.
+ #[derive(Debug)]
+ pub(crate) struct MediaPipelines {
+@@ -62,7 +66,7 @@ pub(crate) struct MediaPipelines {
+ }
+ 
+ impl MediaPipelines {
+-    pub(crate) const fn new(waker: Waker) -> Self {
++    pub(crate) const fn new(waker: Waker, _inbox: MediaInbox) -> Self {
+         Self {
+             waker,
+             pending: Vec::new(),
+diff --git a/crates/llts-android/src/media/error.rs b/crates/llts-android/src/media/error.rs
+index 53f66f2..6b83041 100644
+--- a/crates/llts-android/src/media/error.rs
++++ b/crates/llts-android/src/media/error.rs
+@@ -4,7 +4,7 @@ use llts_signaling::message::VideoCodec;
+ #[derive(Debug, thiserror::Error)]
+ pub(crate) enum MediaError {
+     #[cfg(not(target_os = "android"))]
+-    #[error("hardware media pipelines exist only on Android")]
++    #[error("this media pipeline does not exist on this platform")]
+     Unsupported,
+ 
+     #[cfg(target_os = "android")]
+@@ -39,7 +39,7 @@ pub(crate) enum MediaError {
+         source: ndk::audio::AudioError,
+     },
+ 
+-    #[cfg(all(target_os = "android", feature = "opus"))]
++    #[cfg(all(any(target_os = "android", target_os = "ios"), feature = "opus"))]
+     #[error("the Opus codec could not be set up")]
+     Opus(#[from] opus::Error),
+ 
+diff --git a/crates/llts-android/src/media/mod.rs b/crates/llts-android/src/media/mod.rs
+index f87adde..1c5c0e7 100644
+--- a/crates/llts-android/src/media/mod.rs
++++ b/crates/llts-android/src/media/mod.rs
+@@ -1,27 +1,36 @@
+-//! Hardware media pipelines, run on the runtime thread.
++//! Media pipelines, run on the runtime thread.
+ //!
+-//! Frames stay in codec memory: an encoder renders from a `Surface` the screen or camera draws
+-//! into and its access units go from `MediaCodec`'s output buffers straight into the llts
+-//! stream; a decoder renders into the `Surface` of a view. Off Android the pipelines are absent
+-//! and every attach fails, which keeps the runtime itself testable on a host.
++//! On Android frames stay in codec memory: an encoder renders from a `Surface` the screen or
++//! camera draws into and its access units go from `MediaCodec`'s output buffers straight into
++//! the llts stream; a decoder renders into the `Surface` of a view. On iOS (`llts_pushed`) the app
++//! runs VideoToolbox and the microphone itself and pushes access units and PCM in through the C
++//! surface. Elsewhere the pipelines are absent and every attach fails, which keeps the runtime
++//! itself testable on a host.
+ 
+ mod error;
+ 
+ #[cfg(target_os = "android")]
+ mod android;
+-#[cfg(not(target_os = "android"))]
++#[cfg(all(llts_pushed, not(target_os = "android")))]
++mod pushed;
++#[cfg(not(any(target_os = "android", llts_pushed)))]
+ mod unsupported;
+ 
+ #[cfg(target_os = "android")]
+-pub(crate) use android::{MediaPipelines, Surface};
++pub(crate) use android::{MediaInbox, MediaPipelines, Surface};
+ pub(crate) use error::MediaError;
+-#[cfg(not(target_os = "android"))]
+-pub(crate) use unsupported::{MediaPipelines, Surface};
++#[cfg(all(llts_pushed, not(target_os = "android")))]
++pub(crate) use pushed::{MediaInbox, MediaPipelines, PushError, Surface};
++#[cfg(not(any(target_os = "android", llts_pushed)))]
++pub(crate) use unsupported::{MediaInbox, MediaPipelines, Surface};
+ 
+ use llts_signaling::device::Feature;
+ 
+ /// Whether this build can run `feature`'s half on this device, which is what it announces.
+ pub(crate) const fn implements(feature: Feature) -> bool {
++    if cfg!(all(llts_pushed, not(target_os = "android"))) {
++        return implements_pushed(feature);
++    }
+     match feature {
+         Feature::Mirror | Feature::Camera | Feature::Monitor => cfg!(target_os = "android"),
+         Feature::Mic => cfg!(all(target_os = "android", feature = "opus")),
+@@ -48,3 +57,36 @@ pub(crate) const fn implements(feature: Feature) -> bool {
+         | Feature::FindMy => false,
+     }
+ }
++
++/// iOS: the app pushes camera and microphone in, and shares the clipboard, files, links and its
++/// battery. It cannot read messages, calls, contacts or other apps' notifications, inject input,
++/// or capture the screen outside a broadcast extension, so it does not announce them.
++const fn implements_pushed(feature: Feature) -> bool {
++    match feature {
++        Feature::Camera
++        | Feature::Clipboard
++        | Feature::Files
++        | Feature::Links
++        | Feature::Battery => true,
++        Feature::Mic => cfg!(all(target_os = "ios", feature = "opus")),
++        Feature::Mirror
++        | Feature::Monitor
++        | Feature::Unicursor
++        | Feature::Calls
++        | Feature::Notifications
++        | Feature::Hotspot
++        | Feature::Messages
++        | Feature::CallHistory
++        | Feature::Contacts
++        | Feature::RemoteInput
++        | Feature::DeviceControl
++        | Feature::Capture
++        | Feature::DragDrop
++        | Feature::Cast
++        | Feature::AudioHandoff
++        | Feature::Focus
++        | Feature::LiveActivities
++        | Feature::WifiSharing
++        | Feature::FindMy => false,
++    }
++}
+diff --git a/crates/llts-android/src/media/pushed/inbox.rs b/crates/llts-android/src/media/pushed/inbox.rs
+new file mode 100644
+index 0000000..a743497
+--- /dev/null
++++ b/crates/llts-android/src/media/pushed/inbox.rs
+@@ -0,0 +1,279 @@
++//! The slots that the app pushes into and the runtime drains.
++
++use std::collections::VecDeque;
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++
++use llts_core::stream::StreamKey;
++use llts_signaling::device::DeviceId;
++use llts_signaling::message::StreamParams;
++use llts_wire::{ClockRate, MediaTimestamp, StreamClass};
++
++use crate::media::MediaError;
++use crate::util::wake::Waker;
++
++/// About a quarter of a second at 30 frames per second. When the link is slower than that, the
++/// inbox drops the backlog and asks for a keyframe, so the stream does not fall more behind.
++pub(super) const VIDEO_BACKLOG: usize = 8;
++/// 320 ms of 10 ms Opus frames.
++const AUDIO_BACKLOG: usize = 32;
++
++/// Why the inbox refused a push.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
++pub(crate) enum PushError {
++    #[error("no {class:?} stream {index} with that peer is running")]
++    NoStream { class: StreamClass, index: u8 },
++    #[error("this build cannot encode the microphone")]
++    NoVoiceCodec,
++}
++
++/// Where the app pushes media. The runtime thread holds the other end.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct MediaInbox(Arc<Shared>);
++
++#[derive(Debug, Default)]
++struct Shared {
++    slots: Mutex<Slots>,
++    waker: Mutex<Option<Waker>>,
++}
++
++#[derive(Debug, Default)]
++struct Slots {
++    video: Vec<VideoSlot>,
++    audio: Vec<AudioSlot>,
++}
++
++#[derive(Debug)]
++struct VideoSlot {
++    peer: DeviceId,
++    stream: StreamKey,
++    units: VecDeque<PendingUnit>,
++    /// The app must send a keyframe: the peer asked for one, or the inbox dropped a backlog.
++    keyframe_wanted: bool,
++    /// The peer has no keyframe to decode from, so a delta unit is of no use until one comes.
++    needs_keyframe: bool,
++    bitrate_kbps: u32,
++}
++
++#[derive(Debug)]
++struct AudioSlot {
++    peer: DeviceId,
++    stream: StreamKey,
++    packets: VecDeque<PendingUnit>,
++    #[cfg(all(target_os = "ios", feature = "opus"))]
++    framer: super::voice::Framer,
++}
++
++/// One unit that waits for the runtime to send it.
++#[derive(Debug)]
++pub(super) struct PendingUnit {
++    pub(super) peer: DeviceId,
++    pub(super) stream: StreamKey,
++    pub(super) bytes: Vec<u8>,
++    pub(super) timestamp: MediaTimestamp,
++    pub(super) keyframe: bool,
++}
++
++impl MediaInbox {
++    fn slots(&self) -> MutexGuard<'_, Slots> {
++        self.0.slots.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    fn waker(&self) -> MutexGuard<'_, Option<Waker>> {
++        self.0.waker.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    pub(super) fn wake_with(&self, waker: Waker) {
++        *self.waker() = Some(waker);
++    }
++
++    fn wake(&self) {
++        if let Some(waker) = self.waker().as_ref() {
++            waker.wake();
++        }
++    }
++
++    pub(super) fn open(
++        &self,
++        peer: DeviceId,
++        stream: StreamKey,
++        params: StreamParams,
++    ) -> Result<(), MediaError> {
++        let mut slots = self.slots();
++        slots.remove(peer, stream);
++        match params {
++            StreamParams::Video(video) => slots.video.push(VideoSlot {
++                peer,
++                stream,
++                units: VecDeque::new(),
++                keyframe_wanted: true,
++                needs_keyframe: true,
++                bitrate_kbps: video.bitrate_kbps,
++            }),
++            StreamParams::Audio(_) => slots.audio.push(AudioSlot {
++                peer,
++                stream,
++                packets: VecDeque::new(),
++                #[cfg(all(target_os = "ios", feature = "opus"))]
++                framer: super::voice::Framer::new()?,
++            }),
++        }
++        Ok(())
++    }
++
++    pub(super) fn close(&self, peer: DeviceId, stream: StreamKey) {
++        self.slots().remove(peer, stream);
++    }
++
++    pub(super) fn set_bitrate_kbps(&self, peer: DeviceId, stream: StreamKey, kbps: u32) {
++        if let Some(slot) = self.slots().video_mut(peer, stream) {
++            slot.bitrate_kbps = kbps;
++        }
++    }
++
++    pub(super) fn ask_for_keyframe(&self, peer: DeviceId, stream: StreamKey) {
++        if let Some(slot) = self.slots().video_mut(peer, stream) {
++            slot.keyframe_wanted = true;
++        }
++    }
++
++    /// Queues one access unit of video stream `index` to `peer`. A keyframe unit has its
++    /// parameter sets in front of it (SPS and PPS, or VPS, SPS and PPS), as Annex-B.
++    pub(crate) fn push_video(
++        &self,
++        peer: DeviceId,
++        index: u8,
++        bytes: &[u8],
++        presented: Duration,
++        keyframe: bool,
++    ) -> Result<(), PushError> {
++        {
++            let mut slots = self.slots();
++            let slot = slots
++                .video_by_index(peer, index)
++                .ok_or(PushError::NoStream {
++                    class: StreamClass::Video,
++                    index,
++                })?;
++            if slot.units.len() >= VIDEO_BACKLOG {
++                slot.units.clear();
++                slot.keyframe_wanted = true;
++                slot.needs_keyframe = true;
++            }
++            if keyframe {
++                slot.keyframe_wanted = false;
++                slot.needs_keyframe = false;
++            } else if slot.needs_keyframe {
++                return Ok(());
++            }
++            slot.units.push_back(PendingUnit {
++                peer,
++                stream: slot.stream,
++                bytes: bytes.to_vec(),
++                timestamp: MediaTimestamp::from_duration(presented, ClockRate::VIDEO),
++                keyframe,
++            });
++        }
++        self.wake();
++        Ok(())
++    }
++
++    /// Feeds 48 kHz mono PCM of audio stream `index` to `peer`. The bursts can have any length.
++    pub(crate) fn push_audio(
++        &self,
++        peer: DeviceId,
++        index: u8,
++        samples: &[i16],
++    ) -> Result<(), PushError> {
++        {
++            let mut slots = self.slots();
++            let slot = slots
++                .audio
++                .iter_mut()
++                .find(|slot| slot.peer == peer && slot.stream.index == index)
++                .ok_or(PushError::NoStream {
++                    class: StreamClass::Audio,
++                    index,
++                })?;
++            slot.encode(samples)?;
++            while slot.packets.len() > AUDIO_BACKLOG {
++                slot.packets.pop_front();
++            }
++        }
++        self.wake();
++        Ok(())
++    }
++
++    /// Whether the app must send a keyframe on video stream `index` now. The read clears the
++    /// request. A keyframe push also clears it.
++    pub(crate) fn take_keyframe_request(&self, peer: DeviceId, index: u8) -> bool {
++        self.slots()
++            .video_by_index(peer, index)
++            .is_some_and(|slot| std::mem::take(&mut slot.keyframe_wanted))
++    }
++
++    /// The bitrate that the link can carry for video stream `index`, in kilobits per second.
++    pub(crate) fn bitrate_kbps(&self, peer: DeviceId, index: u8) -> Option<u32> {
++        self.slots()
++            .video_by_index(peer, index)
++            .map(|slot| slot.bitrate_kbps)
++    }
++
++    /// Removes and returns every unit that waits, video first.
++    pub(super) fn take_pending(&self) -> Vec<PendingUnit> {
++        let mut slots = self.slots();
++        let Slots { video, audio } = &mut *slots;
++        video
++            .iter_mut()
++            .flat_map(|slot| slot.units.drain(..))
++            .chain(audio.iter_mut().flat_map(|slot| slot.packets.drain(..)))
++            .collect()
++    }
++}
++
++impl AudioSlot {
++    #[cfg(all(target_os = "ios", feature = "opus"))]
++    fn encode(&mut self, samples: &[i16]) -> Result<(), PushError> {
++        let (peer, stream, packets) = (self.peer, self.stream, &mut self.packets);
++        self.framer.push(samples, |bytes, timestamp| {
++            packets.push_back(PendingUnit {
++                peer,
++                stream,
++                bytes: bytes.to_vec(),
++                timestamp,
++                keyframe: false,
++            });
++        });
++        Ok(())
++    }
++
++    #[cfg(not(all(target_os = "ios", feature = "opus")))]
++    #[expect(
++        clippy::unused_self,
++        reason = "the same call encodes when the build has Opus"
++    )]
++    const fn encode(&mut self, _samples: &[i16]) -> Result<(), PushError> {
++        Err(PushError::NoVoiceCodec)
++    }
++}
++
++impl Slots {
++    fn remove(&mut self, peer: DeviceId, stream: StreamKey) {
++        self.video
++            .retain(|slot| !(slot.peer == peer && slot.stream == stream));
++        self.audio
++            .retain(|slot| !(slot.peer == peer && slot.stream == stream));
++    }
++
++    fn video_mut(&mut self, peer: DeviceId, stream: StreamKey) -> Option<&mut VideoSlot> {
++        self.video
++            .iter_mut()
++            .find(|slot| slot.peer == peer && slot.stream == stream)
++    }
++
++    fn video_by_index(&mut self, peer: DeviceId, index: u8) -> Option<&mut VideoSlot> {
++        self.video
++            .iter_mut()
++            .find(|slot| slot.peer == peer && slot.stream.index == index)
++    }
++}
+diff --git a/crates/llts-android/src/media/pushed/mod.rs b/crates/llts-android/src/media/pushed/mod.rs
+new file mode 100644
+index 0000000..ed88ab6
+--- /dev/null
++++ b/crates/llts-android/src/media/pushed/mod.rs
+@@ -0,0 +1,142 @@
++//! iOS media. The app runs the camera through VideoToolbox and the microphone through
++//! AVAudioEngine. It pushes Annex-B access units and 48 kHz mono PCM in through the C surface.
++//!
++//! The runtime's [`MediaPipelines`] and the app's threads share one [`MediaInbox`]. A
++//! `mediaStart` event with the `Encoder` role opens a slot for the stream. The app pushes into
++//! the slot, the push wakes the runtime, and [`MediaPipelines::pump`] sends the slot's content.
++//! Keyframe requests and bitrate changes from the peer stay in the slot until the app reads
++//! them. This backend does not decode the peer's video on the phone: those starts fail, and the
++//! runtime reports the feature as failed.
++
++mod inbox;
++#[cfg(test)]
++mod tests;
++#[cfg(all(target_os = "ios", feature = "opus"))]
++mod voice;
++
++#[cfg(feature = "jni")]
++use jni::Env;
++#[cfg(feature = "jni")]
++use jni::objects::JObject;
++use llts_core::receive::AssembledFrame;
++use llts_core::send::EncodedSlice;
++use llts_core::stream::StreamKey;
++use llts_core::units::Bitrate;
++use llts_node::{FeatureRequest, MediaRole};
++use llts_signaling::device::DeviceId;
++use llts_signaling::message::{StreamParams, StreamRef};
++
++pub(crate) use inbox::{MediaInbox, PushError};
++
++use super::MediaError;
++use crate::util::stream::stream_key;
++use crate::util::wake::Waker;
++
++/// iOS has no `Surface`: the app pushes encoded units instead.
++#[derive(Debug)]
++pub(crate) enum Surface {}
++
++#[cfg(feature = "jni")]
++impl Surface {
++    pub(crate) const fn encoder_input<'local>(
++        _env: &mut Env<'local>,
++    ) -> Result<(Self, JObject<'local>), MediaError> {
++        Err(MediaError::Unsupported)
++    }
++
++    pub(crate) const fn from_java(
++        _env: &mut Env<'_>,
++        _surface: &JObject<'_>,
++    ) -> Result<Self, MediaError> {
++        Err(MediaError::Unsupported)
++    }
++}
++
++/// The runtime's side of the inbox.
++#[derive(Debug)]
++pub(crate) struct MediaPipelines {
++    inbox: MediaInbox,
++}
++
++impl MediaPipelines {
++    pub(crate) fn new(waker: Waker, inbox: MediaInbox) -> Self {
++        inbox.wake_with(waker);
++        Self { inbox }
++    }
++
++    /// Opens a slot for a stream that this phone encodes.
++    pub(crate) fn start(
++        &mut self,
++        peer: DeviceId,
++        _request: FeatureRequest,
++        role: MediaRole,
++        stream: StreamRef,
++        params: StreamParams,
++    ) -> Result<(), MediaError> {
++        let Some(stream) = stream_key(stream) else {
++            return Ok(());
++        };
++        if role != MediaRole::Encoder {
++            return Err(MediaError::Unsupported);
++        }
++        self.inbox.open(peer, stream, params)
++    }
++
++    #[expect(
++        clippy::needless_pass_by_value,
++        reason = "the Android pipelines consume the surface they are given"
++    )]
++    pub(crate) const fn attach(
++        &mut self,
++        _peer: DeviceId,
++        _index: u8,
++        _role: MediaRole,
++        surface: Surface,
++    ) -> Result<(), MediaError> {
++        match surface {}
++    }
++
++    pub(crate) const fn detach(&mut self, _peer: DeviceId, _index: u8) {}
++
++    pub(crate) fn stop(&mut self, peer: DeviceId, stream: StreamRef) {
++        if let Some(stream) = stream_key(stream) {
++            self.inbox.close(peer, stream);
++        }
++    }
++
++    pub(crate) const fn present(
++        &mut self,
++        _peer: DeviceId,
++        _stream: StreamKey,
++        _frame: &AssembledFrame,
++    ) -> Result<(), MediaError> {
++        Err(MediaError::Unsupported)
++    }
++
++    pub(crate) fn set_bitrate(&mut self, peer: DeviceId, stream: StreamKey, bitrate: Bitrate) {
++        self.inbox
++            .set_bitrate_kbps(peer, stream, bitrate.bits_per_second() / 1_000);
++    }
++
++    pub(crate) fn request_keyframe(&mut self, peer: DeviceId, stream: StreamKey) {
++        self.inbox.ask_for_keyframe(peer, stream);
++    }
++
++    /// Sends all the media that the app pushed since the last pump.
++    pub(crate) fn pump(
++        &mut self,
++        send: &mut dyn FnMut(DeviceId, StreamKey, EncodedSlice<'_>),
++    ) -> Result<(), MediaError> {
++        // The units leave the lock before they go to the socket, so a push never waits on it.
++        for unit in self.inbox.take_pending() {
++            let slice = EncodedSlice::new(&unit.bytes, unit.timestamp).ending_frame();
++            let slice = if unit.keyframe {
++                slice.as_keyframe()
++            } else {
++                slice
++            };
++            send(unit.peer, unit.stream, slice);
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/llts-android/src/media/pushed/tests.rs b/crates/llts-android/src/media/pushed/tests.rs
+new file mode 100644
+index 0000000..7fe879a
+--- /dev/null
++++ b/crates/llts-android/src/media/pushed/tests.rs
+@@ -0,0 +1,139 @@
++#![allow(
++    clippy::panic,
++    reason = "a test that fails a precondition should fail loudly"
++)]
++
++use std::time::Duration;
++
++use llts_core::stream::StreamKey;
++use llts_core::units::Bitrate;
++use llts_node::{FeatureRequest, MediaRole};
++use llts_signaling::device::DeviceId;
++use llts_signaling::message::{MuxClass, StreamParams, StreamRef, VideoCodec, VideoParams};
++use llts_wire::StreamClass;
++
++use super::inbox::VIDEO_BACKLOG;
++use super::{MediaInbox, MediaPipelines, PushError};
++use crate::media::MediaError;
++use crate::util::wake::wake_pair;
++
++const PEER: DeviceId = DeviceId([7; 32]);
++const INDEX: u8 = 2;
++
++fn video_stream(index: u8) -> StreamRef {
++    StreamRef {
++        class: MuxClass::Video,
++        index,
++    }
++}
++
++fn video_params() -> StreamParams {
++    StreamParams::Video(VideoParams {
++        codec: VideoCodec::H264,
++        width: 1280,
++        height: 720,
++        fps_mhz: 30_000,
++        bitrate_kbps: 8_000,
++    })
++}
++
++fn started() -> (MediaInbox, MediaPipelines) {
++    let Ok((waker, _receiver)) = wake_pair() else {
++        panic!("no wake pair");
++    };
++    let inbox = MediaInbox::default();
++    let mut pipelines = MediaPipelines::new(waker, inbox.clone());
++    let opened = pipelines.start(
++        PEER,
++        FeatureRequest::Mic,
++        MediaRole::Encoder,
++        video_stream(INDEX),
++        video_params(),
++    );
++    assert!(opened.is_ok(), "the encoder slot did not open");
++    (inbox, pipelines)
++}
++
++fn push(inbox: &MediaInbox, bytes: &[u8], keyframe: bool) {
++    assert_eq!(
++        inbox.push_video(PEER, INDEX, bytes, Duration::ZERO, keyframe),
++        Ok(())
++    );
++}
++
++fn pumped(pipelines: &mut MediaPipelines) -> Vec<(Vec<u8>, bool)> {
++    let mut sent = Vec::new();
++    let pumped =
++        pipelines.pump(&mut |_, _, slice| sent.push((slice.bytes().to_vec(), slice.is_keyframe())));
++    assert!(pumped.is_ok(), "the pump failed");
++    sent
++}
++
++#[test]
++fn a_stream_starts_at_its_first_keyframe() {
++    let (inbox, mut pipelines) = started();
++    assert!(inbox.take_keyframe_request(PEER, INDEX));
++    push(&inbox, b"delta-before", false);
++    push(&inbox, b"key", true);
++    push(&inbox, b"delta", false);
++    assert_eq!(
++        pumped(&mut pipelines),
++        vec![(b"key".to_vec(), true), (b"delta".to_vec(), false)]
++    );
++    assert!(!inbox.take_keyframe_request(PEER, INDEX));
++}
++
++#[test]
++fn a_keyframe_request_from_the_peer_keeps_the_deltas_flowing() {
++    let (inbox, mut pipelines) = started();
++    push(&inbox, b"key", true);
++    pipelines.request_keyframe(PEER, StreamKey::new(StreamClass::Video, INDEX));
++    push(&inbox, b"delta", false);
++    assert!(inbox.take_keyframe_request(PEER, INDEX));
++    assert_eq!(pumped(&mut pipelines).len(), 2);
++}
++
++#[test]
++fn a_full_backlog_is_dropped_until_the_next_keyframe() {
++    let (inbox, mut pipelines) = started();
++    push(&inbox, b"key", true);
++    for _ in 0..VIDEO_BACKLOG + 3 {
++        push(&inbox, b"delta", false);
++    }
++    assert!(pumped(&mut pipelines).is_empty());
++    assert!(inbox.take_keyframe_request(PEER, INDEX));
++    push(&inbox, b"key-again", true);
++    assert_eq!(pumped(&mut pipelines), vec![(b"key-again".to_vec(), true)]);
++}
++
++#[test]
++fn the_peer_sets_the_bitrate_and_a_stop_closes_the_slot() {
++    let (inbox, mut pipelines) = started();
++    assert_eq!(inbox.bitrate_kbps(PEER, INDEX), Some(8_000));
++    let Some(bitrate) = Bitrate::from_kilobits_per_second(3_000) else {
++        panic!("no bitrate");
++    };
++    pipelines.set_bitrate(PEER, StreamKey::new(StreamClass::Video, INDEX), bitrate);
++    assert_eq!(inbox.bitrate_kbps(PEER, INDEX), Some(3_000));
++    pipelines.stop(PEER, video_stream(INDEX));
++    assert_eq!(
++        inbox.push_video(PEER, INDEX, b"key", Duration::ZERO, true),
++        Err(PushError::NoStream {
++            class: StreamClass::Video,
++            index: INDEX
++        })
++    );
++}
++
++#[test]
++fn the_phone_does_not_decode_video() {
++    let (_inbox, mut pipelines) = started();
++    let refused = pipelines.start(
++        PEER,
++        FeatureRequest::Mic,
++        MediaRole::Decoder,
++        video_stream(3),
++        video_params(),
++    );
++    assert!(matches!(refused, Err(MediaError::Unsupported)));
++}
+diff --git a/crates/llts-android/src/media/pushed/voice.rs b/crates/llts-android/src/media/pushed/voice.rs
+new file mode 100644
+index 0000000..88bcbf2
+--- /dev/null
++++ b/crates/llts-android/src/media/pushed/voice.rs
+@@ -0,0 +1,82 @@
++//! Opus for the microphone. It cuts the PCM as the Android pipeline does: 10 ms frames at
++//! 48 kHz, mono, 32 kb/s with in-band FEC.
++
++use llts_wire::MediaTimestamp;
++use opus::{Application, Bitrate, Channels, Encoder};
++
++use crate::media::MediaError;
++
++const SAMPLE_RATE: u32 = 48_000;
++const FRAME_SAMPLES: usize = 480;
++const FRAME_TICKS: u32 = 480;
++const MAX_PACKET: usize = 400;
++const VOICE_BITRATE: i32 = 32_000;
++const EXPECTED_LOSS_PERCENT: i32 = 10;
++
++pub(super) struct Framer {
++    pcm: [i16; FRAME_SAMPLES],
++    filled: usize,
++    next_sample: u32,
++    encoder: Encoder,
++}
++
++impl std::fmt::Debug for Framer {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        formatter
++            .debug_struct("Framer")
++            .field("filled", &self.filled)
++            .field("next_sample", &self.next_sample)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Framer {
++    pub(super) fn new() -> Result<Self, MediaError> {
++        let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)?;
++        encoder.set_bitrate(Bitrate::Bits(VOICE_BITRATE))?;
++        encoder.set_inband_fec(true)?;
++        encoder.set_packet_loss_perc(EXPECTED_LOSS_PERCENT)?;
++        Ok(Self {
++            pcm: [0; FRAME_SAMPLES],
++            filled: 0,
++            next_sample: 0,
++            encoder,
++        })
++    }
++
++    /// Cuts `samples` into 10 ms frames and gives each encoded packet to `emit`.
++    pub(super) fn push(
++        &mut self,
++        mut samples: &[i16],
++        mut emit: impl FnMut(&[u8], MediaTimestamp),
++    ) {
++        while !samples.is_empty() {
++            let take = (FRAME_SAMPLES - self.filled).min(samples.len());
++            let Some((head, rest)) = samples.split_at_checked(take) else {
++                return;
++            };
++            if let Some(target) = self.pcm.get_mut(self.filled..self.filled + take) {
++                target.copy_from_slice(head);
++            }
++            self.filled += take;
++            samples = rest;
++            if self.filled == FRAME_SAMPLES {
++                self.encode_frame(&mut emit);
++                self.filled = 0;
++            }
++        }
++    }
++
++    fn encode_frame(&mut self, emit: &mut impl FnMut(&[u8], MediaTimestamp)) {
++        let mut packet = [0u8; MAX_PACKET];
++        match self.encoder.encode(&self.pcm, &mut packet) {
++            Ok(len) => {
++                if let Some(bytes) = packet.get(..len) {
++                    emit(bytes, MediaTimestamp::new(self.next_sample));
++                }
++            }
++            Err(error) => log::warn!("Opus could not encode a frame: {error}"),
++        }
++        self.next_sample = self.next_sample.wrapping_add(FRAME_TICKS);
++    }
++}
+diff --git a/crates/llts-android/src/media/unsupported.rs b/crates/llts-android/src/media/unsupported.rs
+index 21554bb..6cdf0e8 100644
+--- a/crates/llts-android/src/media/unsupported.rs
++++ b/crates/llts-android/src/media/unsupported.rs
+@@ -1,4 +1,6 @@
++#[cfg(feature = "jni")]
+ use jni::Env;
++#[cfg(feature = "jni")]
+ use jni::objects::JObject;
+ use llts_core::receive::AssembledFrame;
+ use llts_core::send::EncodedSlice;
+@@ -15,6 +17,7 @@ use crate::util::wake::Waker;
+ #[derive(Debug)]
+ pub(crate) enum Surface {}
+ 
++#[cfg(feature = "jni")]
+ impl Surface {
+     pub(crate) const fn encoder_input<'local>(
+         _env: &mut Env<'local>,
+@@ -30,13 +33,17 @@ impl Surface {
+     }
+ }
+ 
++/// What the app pushes media into; nothing is pushed off Android and iOS.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct MediaInbox {}
++
+ /// Stands in for the Android pipelines on a host: starts are accepted and remembered by
+ /// nothing, and there is never anything to send.
+ #[derive(Debug)]
+ pub(crate) struct MediaPipelines;
+ 
+ impl MediaPipelines {
+-    pub(crate) fn new(_waker: Waker) -> Self {
++    pub(crate) fn new(_waker: Waker, _inbox: MediaInbox) -> Self {
+         Self
+     }
+ 
+diff --git a/crates/llts-android/src/bridge/registry.rs b/crates/llts-android/src/registry.rs
+similarity index 60%
+rename from crates/llts-android/src/bridge/registry.rs
+rename to crates/llts-android/src/registry.rs
+index 59b5bdb..fdf077d 100644
+--- a/crates/llts-android/src/bridge/registry.rs
++++ b/crates/llts-android/src/registry.rs
+@@ -1,24 +1,22 @@
+ use std::sync::atomic::{AtomicI64, Ordering};
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+-use jni::sys::jlong;
+-
+ use crate::error::BridgeError;
+ use crate::runtime::Instance;
+ 
+-/// Running instances by handle. Handles count up from 1 and are never reused, so a handle Kotlin
+-/// kept after `nativeStop` names nothing rather than a newer instance.
+-static INSTANCES: Mutex<Vec<(jlong, Arc<Instance>)>> = Mutex::new(Vec::new());
++/// Running instances by handle, shared by the JNI and C surfaces. Handles count up from 1 and
++/// are never reused, so a handle kept after a stop names nothing rather than a newer instance.
++static INSTANCES: Mutex<Vec<(i64, Arc<Instance>)>> = Mutex::new(Vec::new());
+ static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+ 
+-pub(super) fn register(instance: Instance) -> jlong {
++pub(crate) fn register(instance: Instance) -> i64 {
+     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+     instances().push((handle, Arc::new(instance)));
+     handle
+ }
+ 
+ /// The instance behind `handle`, kept alive by the caller even if another thread stops it.
+-pub(super) fn instance(handle: jlong) -> Result<Arc<Instance>, BridgeError> {
++pub(crate) fn instance(handle: i64) -> Result<Arc<Instance>, BridgeError> {
+     instances()
+         .iter()
+         .find(|(registered, _)| *registered == handle)
+@@ -26,7 +24,7 @@ pub(super) fn instance(handle: jlong) -> Result<Arc<Instance>, BridgeError> {
+         .ok_or(BridgeError::NotRunning)
+ }
+ 
+-pub(super) fn unregister(handle: jlong) -> Option<Arc<Instance>> {
++pub(crate) fn unregister(handle: i64) -> Option<Arc<Instance>> {
+     let mut instances = instances();
+     let position = instances
+         .iter()
+@@ -34,6 +32,6 @@ pub(super) fn unregister(handle: jlong) -> Option<Arc<Instance>> {
+     Some(instances.swap_remove(position).1)
+ }
+ 
+-fn instances() -> std::sync::MutexGuard<'static, Vec<(jlong, Arc<Instance>)>> {
++fn instances() -> std::sync::MutexGuard<'static, Vec<(i64, Arc<Instance>)>> {
+     INSTANCES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+diff --git a/crates/llts-android/src/runtime/event_loop.rs b/crates/llts-android/src/runtime/event_loop.rs
+index a5bb5d9..3fcf42f 100644
+--- a/crates/llts-android/src/runtime/event_loop.rs
++++ b/crates/llts-android/src/runtime/event_loop.rs
+@@ -12,7 +12,7 @@ use super::SharedAdvertisements;
+ use crate::command::Command;
+ use crate::error::describe;
+ use crate::event_json;
+-use crate::media::MediaPipelines;
++use crate::media::{MediaInbox, MediaPipelines};
+ use crate::store::{FfspLinks, PeerFeatureStore};
+ use crate::util::clock::NodeClock;
+ use crate::util::readiness::wait_readable;
+@@ -42,6 +42,7 @@ pub(super) struct Wiring {
+     pub(super) waker: Waker,
+     pub(super) events: SyncSender<String>,
+     pub(super) advertisements: SharedAdvertisements,
++    pub(super) media: MediaInbox,
+ }
+ 
+ /// Remote input of every feature travels on the session's first input stream, which both ends
+@@ -67,7 +68,7 @@ impl EventLoop {
+         Self {
+             driver,
+             node,
+-            media: MediaPipelines::new(wiring.waker),
++            media: MediaPipelines::new(wiring.waker, wiring.media),
+             clock,
+             features,
+             ffsp,
+diff --git a/crates/llts-android/src/runtime/mod.rs b/crates/llts-android/src/runtime/mod.rs
+index 00872ee..71f850e 100644
+--- a/crates/llts-android/src/runtime/mod.rs
++++ b/crates/llts-android/src/runtime/mod.rs
+@@ -31,6 +31,7 @@ use crate::command::Command;
+ use crate::config::StartConfig;
+ use crate::error::BridgeError;
+ use crate::event_json;
++use crate::media::MediaInbox;
+ use crate::store::{FfspLinks, PeerFeatureStore};
+ use crate::util::clock::NodeClock;
+ use crate::util::wake::{Waker, wake_pair};
+@@ -46,6 +47,12 @@ pub(crate) struct Instance {
+     waker: Waker,
+     events: Mutex<Receiver<String>>,
+     advertisements: SharedAdvertisements,
++    /// Where the app pushes encoded media on iOS; empty elsewhere.
++    #[cfg_attr(
++        not(all(feature = "capi", llts_pushed)),
++        expect(dead_code, reason = "only the iOS C surface pushes media")
++    )]
++    media: MediaInbox,
+     thread: Mutex<Option<JoinHandle<()>>>,
+ }
+ 
+@@ -97,12 +104,14 @@ impl Instance {
+         let _ = events.try_send(event_json::ready(&node.id(), port));
+         let _ = events.try_send(event_json::app_event(&AppEvent::DevicesChanged, &node));
+         let advertisements = SharedAdvertisements::default();
++        let media = MediaInbox::default();
+         let wiring = Wiring {
+             commands: command_queue,
+             wake,
+             waker: waker.clone(),
+             events,
+             advertisements: advertisements.clone(),
++            media: media.clone(),
+         };
+         let thread = thread::Builder::new()
+             .name("llts".to_owned())
+@@ -115,6 +124,7 @@ impl Instance {
+             waker,
+             events: Mutex::new(event_queue),
+             advertisements,
++            media,
+             thread: Mutex::new(Some(thread)),
+         })
+     }
+@@ -149,6 +159,12 @@ impl Instance {
+         events.recv().ok()
+     }
+ 
++    /// The inbox the C surface pushes camera access units and microphone PCM into.
++    #[cfg(all(feature = "capi", llts_pushed))]
++    pub(crate) const fn media(&self) -> &MediaInbox {
++        &self.media
++    }
++
+     pub(crate) fn advertisements(&self) -> Vec<u8> {
+         self.advertisements.encoded()
+     }
+diff --git a/crates/llts-android/src/util/mod.rs b/crates/llts-android/src/util/mod.rs
+index 1bee687..e07f5c3 100644
+--- a/crates/llts-android/src/util/mod.rs
++++ b/crates/llts-android/src/util/mod.rs
+@@ -2,6 +2,6 @@ pub(crate) mod clock;
+ pub(crate) mod device_hex;
+ pub(crate) mod names;
+ pub(crate) mod readiness;
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", llts_pushed))]
+ pub(crate) mod stream;
+ pub(crate) mod wake;
+-- 
+2.56.1
+
