@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: keep newlines out of GTK and Qt settings files
+
+A theme could put a newline in a font or theme name and add any line,
+such as gtk-modules, to settings.ini or qt5ct.conf. Refuse values with
+control characters and keys with "=", and fall back for unsafe names.
+
+Fixes audit finding crownos-theme-engine A1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/error.rs          |  2 ++
+ src/target/gtk.rs     |  2 +-
+ src/target/icons.rs   |  2 +-
+ src/target/qt.rs      |  2 +-
+ src/theme.rs          | 34 +++++++++++++++++++++++----
+ src/util/ini.rs       | 53 ++++++++++++++++++++++++++++++++++++++-----
+ src/util/mod.rs       |  1 +
+ src/util/safe_text.rs | 30 ++++++++++++++++++++++++
+ 8 files changed, 112 insertions(+), 14 deletions(-)
+ create mode 100644 src/util/safe_text.rs
+
+diff --git a/src/error.rs b/src/error.rs
+index e849c6e..0524e32 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -25,6 +25,8 @@ pub enum TargetError {
+     Template(#[from] TemplateError),
+     #[error("`{program}` failed: {detail}")]
+     Command { program: String, detail: String },
++    #[error(transparent)]
++    NotOneLine(#[from] crate::util::ini::NotOneLine),
+ }
+ 
+ pub(crate) trait IoResultExt<T> {
+diff --git a/src/target/gtk.rs b/src/target/gtk.rs
+index 5f2ad91..39edd74 100644
+--- a/src/target/gtk.rs
++++ b/src/target/gtk.rs
+@@ -40,7 +40,7 @@ impl Target for Gtk {
+                 Ok(managed_block::upsert(css, Comment::Css, &colors))
+             })?;
+             fs::update(&dir.join("settings.ini"), |text| {
+-                Ok(ini::set_keys(text, "Settings", &settings))
++                Ok(ini::set_keys(text, "Settings", &settings)?)
+             })?;
+         }
+ 
+diff --git a/src/target/icons.rs b/src/target/icons.rs
+index c8b2ced..25415cd 100644
+--- a/src/target/icons.rs
++++ b/src/target/icons.rs
+@@ -38,7 +38,7 @@ impl Target for Icons {
+         for version in GTK_VERSIONS {
+             fs::update(
+                 &environment.config_path(version).join("settings.ini"),
+-                |text| Ok(ini::set_keys(text, "Settings", &settings)),
++                |text| Ok(ini::set_keys(text, "Settings", &settings)?),
+             )?;
+         }
+ 
+diff --git a/src/target/qt.rs b/src/target/qt.rs
+index 4fe501c..1fb39f6 100644
+--- a/src/target/qt.rs
++++ b/src/target/qt.rs
+@@ -52,7 +52,7 @@ impl Target for Qt {
+                     .map(|icons| ("icon_theme", icons)),
+             );
+             fs::update(&dir.join(format!("{tool}.conf")), |text| {
+-                Ok(ini::set_keys(text, "Appearance", &settings))
++                Ok(ini::set_keys(text, "Appearance", &settings)?)
+             })?;
+         }
+         Ok(())
+diff --git a/src/theme.rs b/src/theme.rs
+index ee93720..3e6bd09 100644
+--- a/src/theme.rs
++++ b/src/theme.rs
+@@ -7,7 +7,7 @@ use crate::config::EngineConfig;
+ use crate::error::TemplateError;
+ use crate::mode::Mode;
+ use crate::palette::{Palette, accent_stops};
+-use crate::util::template;
++use crate::util::{safe_text, template};
+ 
+ /// The GNOME default UI text size, before the CrownOS font scale.
+ const UI_FONT_POINTS: f32 = 11.0;
+@@ -70,20 +70,29 @@ impl Theme {
+                     _ => None,
+                 })
+         });
+-        let named = |name: &str| (!name.is_empty()).then(|| name.to_owned());
++        let named = |name: &str| safe_text::is_theme_name(name).then(|| name.to_owned());
++        let font_defaults = ThemeOverrides::default().font;
++        let font = |family: &str, default: &str| {
++            if safe_text::is_single_line(family) {
++                family.to_owned()
++            } else {
++                default.to_owned()
++            }
++        };
+         Self {
+             mode,
+             accent: appearance.accent,
+             palette,
+-            ui_font: overrides.font.family.clone(),
++            ui_font: font(&overrides.font.family, &font_defaults.family),
+             ui_font_points: (UI_FONT_POINTS * overrides.font.scale * 10.0).round() / 10.0,
+-            mono_font: overrides.font.mono.clone(),
++            mono_font: font(&overrides.font.mono, &font_defaults.mono),
+             icon_theme: named(&appearance.icon_theme),
+             cursor_theme: named(&appearance.cursor_theme),
+             gtk_theme: config
+                 .gtk_theme
+                 .as_ref()
+-                .map(|pair| mode.pick(&pair.dark, &pair.light).clone()),
++                .map(|pair| mode.pick(&pair.dark, &pair.light))
++                .and_then(|name| named(name)),
+         }
+     }
+ 
+@@ -151,6 +160,21 @@ mod tests {
+         Theme::from_settings(appearance, overrides, &EngineConfig::default())
+     }
+ 
++    #[test]
++    fn a_value_with_a_newline_does_not_reach_any_target() {
++        let appearance = Appearance {
++            icon_theme: "Papirus\ngtk-modules=/tmp/evil.so".into(),
++            cursor_theme: "../../evil".into(),
++            ..Appearance::default()
++        };
++        let mut overrides = ThemeOverrides::default();
++        overrides.font.family = "Inter\ngtk-modules=/tmp/evil.so\n#".into();
++        let theme = theme(&appearance, &overrides);
++        assert_eq!(theme.ui_font, ThemeOverrides::default().font.family);
++        assert_eq!(theme.icon_theme, None);
++        assert_eq!(theme.cursor_theme, None);
++    }
++
+     #[test]
+     fn named_accent_then_gradient_then_token_wins() {
+         let appearance = Appearance {
+diff --git a/src/util/ini.rs b/src/util/ini.rs
+index cd3ce58..71a59c4 100644
+--- a/src/util/ini.rs
++++ b/src/util/ini.rs
+@@ -4,7 +4,36 @@
+ use std::borrow::Cow;
+ use std::mem;
+ 
+-pub fn set_keys<'a>(text: &'a str, section: &str, entries: &[(&str, &str)]) -> Cow<'a, str> {
++use crate::util::safe_text;
++
++/// A value with a newline or another control character, which would add lines
++/// of its own to the file.
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++#[error("the value of {key} is not one line of text")]
++pub struct NotOneLine {
++    pub key: String,
++}
++
++/// # Errors
++///
++/// [`NotOneLine`] when a key or a value is not one line of text; the text is
++/// then not changed.
++pub fn set_keys<'a>(
++    text: &'a str,
++    section: &str,
++    entries: &[(&str, &str)],
++) -> Result<Cow<'a, str>, NotOneLine> {
++    if let Some((key, _)) = entries.iter().find(|(key, value)| {
++        !safe_text::is_single_line(key) || !safe_text::is_single_line(value) || key.contains('=')
++    }) {
++        return Err(NotOneLine {
++            key: (*key).to_owned(),
++        });
++    }
++    Ok(set_checked_keys(text, section, entries))
++}
++
++fn set_checked_keys<'a>(text: &'a str, section: &str, entries: &[(&str, &str)]) -> Cow<'a, str> {
+     let mut written = vec![false; entries.len()];
+     let mut out = String::with_capacity(text.len() + 64);
+     let mut in_section = false;
+@@ -84,7 +113,7 @@ mod tests {
+     #[test]
+     fn replaces_existing_and_appends_missing_keys_inside_the_section() {
+         let text = "[Settings]\ngtk-theme-name = Old\n; note\n\n[Other]\ngtk-theme-name=Keep\n";
+-        let updated = set_keys(
++        let updated = set_checked_keys(
+             text,
+             "Settings",
+             &[("gtk-theme-name", "New"), ("dark", "1")],
+@@ -95,20 +124,32 @@ mod tests {
+         );
+         assert!(matches!(
+             set_keys(&updated, "Settings", &[("dark", "1")]),
+-            Cow::Borrowed(_)
++            Ok(Cow::Borrowed(_))
+         ));
+     }
+ 
+     #[test]
+     fn creates_the_section_and_drops_duplicate_keys() {
+         assert_eq!(
+-            set_keys("", "Appearance", &[("a", "1")]),
++            set_checked_keys("", "Appearance", &[("a", "1")]),
+             "[Appearance]\na=1\n"
+         );
+         assert_eq!(
+-            set_keys("[S]\na=1\na=2\n", "S", &[("a", "3")]),
++            set_checked_keys("[S]\na=1\na=2\n", "S", &[("a", "3")]),
+             "[S]\na=3\n"
+         );
+-        assert_eq!(set_keys("[X]\n", "S", &[("a", "3")]), "[X]\n\n[S]\na=3\n");
++        assert_eq!(
++            set_checked_keys("[X]\n", "S", &[("a", "3")]),
++            "[X]\n\n[S]\na=3\n"
++        );
++    }
++
++    #[test]
++    fn a_value_with_a_newline_is_refused() {
++        let text = "[Settings]\ngtk-font-name=Inter 11\n";
++        for value in ["Inter\ngtk-modules=/tmp/evil.so", "a\rb", "a\0b"] {
++            assert!(set_keys(text, "Settings", &[("gtk-font-name", value)]).is_err());
++        }
++        assert!(set_keys(text, "Settings", &[("gtk-modules=x", "1")]).is_err());
+     }
+ }
+diff --git a/src/util/mod.rs b/src/util/mod.rs
+index cd3020c..6adaff1 100644
+--- a/src/util/mod.rs
++++ b/src/util/mod.rs
+@@ -5,4 +5,5 @@ pub mod instance_lock;
+ pub mod managed_block;
+ pub mod paths;
+ pub mod process;
++pub mod safe_text;
+ pub mod template;
+diff --git a/src/util/safe_text.rs b/src/util/safe_text.rs
+new file mode 100644
+index 0000000..4b60995
+--- /dev/null
++++ b/src/util/safe_text.rs
+@@ -0,0 +1,30 @@
++//! Checks for text from a theme that goes into the configuration files of other
++//! programs. A newline in such a value adds a line of its own, such as
++//! `gtk-modules=/path/to/library.so` in a GTK `settings.ini`.
++
++/// Whether `value` is one line with no control characters.
++pub fn is_single_line(value: &str) -> bool {
++    !value.chars().any(char::is_control)
++}
++
++/// Whether `name` can be a theme name: one line, not empty, no path separator,
++/// and not a hidden or parent folder.
++pub fn is_theme_name(name: &str) -> bool {
++    !name.is_empty() && is_single_line(name) && !name.contains('/') && !name.starts_with('.')
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_newline_or_a_path_is_not_a_theme_name() {
++        assert!(is_theme_name("Adwaita"));
++        assert!(is_theme_name("Papirus Dark"));
++        assert!(!is_theme_name("a\nb"));
++        assert!(!is_theme_name("a\rb"));
++        assert!(!is_theme_name("../../etc"));
++        assert!(!is_theme_name(".hidden"));
++        assert!(!is_theme_name(""));
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

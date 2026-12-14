@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(dbus): keep the portal names and answer only the bar
+
+The portal's bus names could be taken, and anyone on the session bus
+could redirect, stop or list casts through the bar interface. Request
+the names without replacement, and answer the control interface only
+for /usr/bin/crownbar.
+
+Fixes audit findings xdg-desktop-portal-crownos 1 and 2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ portal/src/dbus/control.rs | 46 ++++++++++++++++++++++++++---
+ portal/src/dbus/mod.rs     |  4 +++
+ portal/src/util/caller.rs  | 60 ++++++++++++++++++++++++++++++++++++++
+ portal/src/util/mod.rs     |  1 +
+ 4 files changed, 107 insertions(+), 4 deletions(-)
+ create mode 100644 portal/src/util/caller.rs
+
+diff --git a/portal/src/dbus/control.rs b/portal/src/dbus/control.rs
+index 82e0e80..7ab2a19 100644
+--- a/portal/src/dbus/control.rs
++++ b/portal/src/dbus/control.rs
+@@ -2,14 +2,20 @@
+ //! shared, and how it switches or stops it.
+ //!
+ //! The bar is trusted UI — the user picks a new source there themselves —
+-//! so a switch goes straight to the cast without asking again.
++//! so a switch goes straight to the cast without asking again. For that
++//! reason only the bar may switch or stop a cast and read the window titles.
+ 
++use zbus::message::Header;
+ use zbus::object_server::SignalEmitter;
+-use zbus::{ObjectServer, fdo, interface};
++use zbus::{Connection, ObjectServer, fdo, interface};
+ 
+ use super::session::{self, Sessions};
+ use crate::cast::{CastId, Caster};
+ use crate::chooser;
++use crate::util::caller;
++
++/// The program that may switch and stop casts.
++const BAR_EXECUTABLE: &str = "/usr/bin/crownbar";
+ 
+ pub const BUS_NAME: &str = "org.crownos.ScreenCast";
+ pub const PATH: &str = "/org/crownos/ScreenCast";
+@@ -25,6 +31,22 @@ impl Control {
+     }
+ }
+ 
++/// Refuses the call unless it comes from the bar.
++async fn require_bar(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
++    let sender = header
++        .sender()
++        .ok_or_else(|| fdo::Error::AccessDenied("the call has no sender".into()))?;
++    match caller::executable(connection, sender.clone().into()).await {
++        Some(executable) if executable.as_os_str() == BAR_EXECUTABLE => Ok(()),
++        executable => {
++            tracing::warn!(%sender, ?executable, "refused a screen-cast control call");
++            Err(fdo::Error::AccessDenied(format!(
++                "only {BAR_EXECUTABLE} may control screen casts"
++            )))
++        }
++    }
++}
++
+ /// `(kind, id)`, how a source travels over the bus.
+ fn kind_and_id(encoded: &str) -> (&str, &str) {
+     encoded.split_once(':').unwrap_or(("", encoded))
+@@ -48,7 +70,12 @@ impl Control {
+     }
+ 
+     /// What a cast could switch to: kind, id, name, and a line of detail.
+-    async fn sources(&self) -> fdo::Result<Vec<(String, String, String, String)>> {
++    async fn sources(
++        &self,
++        #[zbus(connection)] connection: &Connection,
++        #[zbus(header)] header: Header<'_>,
++    ) -> fdo::Result<Vec<(String, String, String, String)>> {
++        require_bar(connection, &header).await?;
+         let catalog = self
+             .caster
+             .catalog()
+@@ -74,8 +101,11 @@ impl Control {
+         cast: u64,
+         kind: String,
+         source: String,
++        #[zbus(connection)] connection: &Connection,
++        #[zbus(header)] header: Header<'_>,
+         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+     ) -> fdo::Result<()> {
++        require_bar(connection, &header).await?;
+         let id = CastId(cast);
+         let mut active = self
+             .sessions
+@@ -104,10 +134,18 @@ impl Control {
+         Ok(())
+     }
+ 
+-    async fn stop(&self, cast: u64, #[zbus(object_server)] server: &ObjectServer) {
++    async fn stop(
++        &self,
++        cast: u64,
++        #[zbus(connection)] connection: &Connection,
++        #[zbus(header)] header: Header<'_>,
++        #[zbus(object_server)] server: &ObjectServer,
++    ) -> fdo::Result<()> {
++        require_bar(connection, &header).await?;
+         let id = CastId(cast);
+         self.caster.stop(id);
+         session::close(server, &self.sessions, id).await;
++        Ok(())
+     }
+ }
+ 
+diff --git a/portal/src/dbus/mod.rs b/portal/src/dbus/mod.rs
+index 7acdf01..19f763e 100644
+--- a/portal/src/dbus/mod.rs
++++ b/portal/src/dbus/mod.rs
+@@ -25,7 +25,11 @@ const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+ /// Serves the portal until the bus connection goes away.
+ pub async fn serve(caster: Caster, ended: mpsc::UnboundedReceiver<CastId>) -> anyhow::Result<()> {
+     let sessions = Sessions::default();
++    // Another process must not take a name from the portal: it would answer
++    // consent prompts and screen-cast requests in its place.
+     let connection = zbus::connection::Builder::session()?
++        .allow_name_replacements(false)
++        .replace_existing_names(false)
+         .serve_at(
+             OBJECT_PATH,
+             ScreenCast::new(caster.clone(), sessions.clone()),
+diff --git a/portal/src/util/caller.rs b/portal/src/util/caller.rs
+new file mode 100644
+index 0000000..5b5828a
+--- /dev/null
++++ b/portal/src/util/caller.rs
+@@ -0,0 +1,60 @@
++//! Who sent a D-Bus call.
++//!
++//! The bus tells the executable of the sender only through its credentials.
++//! The process is pinned with the pidfd the bus gives (`ProcessFD`), so a
++//! process id that is used again by another process cannot be read by
++//! mistake. A bus that does not give a pidfd identifies nobody.
++
++use std::os::fd::AsRawFd;
++use std::path::PathBuf;
++
++use zbus::Connection;
++use zbus::names::BusName;
++
++/// The executable of the process that owns the connection `sender`.
++pub async fn executable(connection: &Connection, sender: BusName<'_>) -> Option<PathBuf> {
++    let bus = zbus::fdo::DBusProxy::new(connection).await.ok()?;
++    let credentials = bus.get_connection_credentials(sender).await.ok()?;
++    let pidfd = credentials.process_fd()?.as_raw_fd();
++    let pid = pid_of(pidfd)?;
++    let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
++    // The pidfd still names a running process with the same id, so the link
++    // was read from that process and not from a new one with its id.
++    (pid_of(pidfd) == Some(pid)).then_some(executable)
++}
++
++/// The process id behind `pidfd`, or `None` when the process is gone.
++fn pid_of(pidfd: i32) -> Option<u32> {
++    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{pidfd}")).ok()?;
++    info.lines()
++        .find_map(|line| line.strip_prefix("Pid:"))
++        .and_then(|pid| pid.trim().parse::<i64>().ok())
++        .and_then(|pid| u32::try_from(pid).ok())
++        .filter(|pid| *pid > 0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_closed_or_unknown_descriptor_names_no_process() {
++        assert_eq!(pid_of(-1), None);
++        assert_eq!(pid_of(i32::MAX), None);
++    }
++
++    #[tokio::test]
++    async fn the_bus_names_the_executable_of_a_connection() -> zbus::Result<()> {
++        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
++            eprintln!("skipping: there is no session bus");
++            return Ok(());
++        }
++        let connection = Connection::session().await?;
++        let Some(name) = connection.unique_name() else {
++            panic!("a bus connection has a unique name");
++        };
++        let found = executable(&connection, name.clone().into()).await;
++        assert_eq!(found, std::env::current_exe().ok());
++        Ok(())
++    }
++}
+diff --git a/portal/src/util/mod.rs b/portal/src/util/mod.rs
+index 290a6c2..bd268ec 100644
+--- a/portal/src/util/mod.rs
++++ b/portal/src/util/mod.rs
+@@ -1,2 +1,3 @@
+ pub mod bits;
++pub mod caller;
+ pub mod desktop_entry;
+-- 
+2.54.0 (Apple Git-157)
+

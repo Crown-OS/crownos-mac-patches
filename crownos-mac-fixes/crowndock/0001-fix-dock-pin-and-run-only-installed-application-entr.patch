@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(dock): pin and run only installed application entries
+
+A drop accepted any .desktop file, and a click ran its Exec= line. Now
+a drop must name a file in an applications folder that the user or root
+owns and that others cannot write. The launcher checks this again. A
+file:// URI with a remote host or a ".." segment names no local path.
+
+Fixes audit finding crowndock H1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/dock/drag.rs            |  12 +++-
+ src/launcher.rs             |  12 +++-
+ src/util.rs                 |   1 +
+ src/util/installed_entry.rs | 112 ++++++++++++++++++++++++++++++++++++
+ src/util/uri.rs             |  31 ++++++++--
+ 5 files changed, 162 insertions(+), 6 deletions(-)
+ create mode 100644 src/util/installed_entry.rs
+
+diff --git a/src/dock/drag.rs b/src/dock/drag.rs
+index 3b33b95..bdbfc8c 100644
+--- a/src/dock/drag.rs
++++ b/src/dock/drag.rs
+@@ -15,7 +15,10 @@ use crownui::{
+ use super::{icons, slots, state::Dock};
+ use crate::{
+     desktop_entry, icon,
+-    util::uri::{self, URI_LIST},
++    util::{
++        installed_entry::installed_entry,
++        uri::{self, URI_LIST},
++    },
+ };
+ 
+ /// Hands `path`'s icon to the compositor to carry, held at `grip`, and opens a gap where it was.
+@@ -94,6 +97,13 @@ pub fn drop(cx: &mut Cx, dock: Dock, event: &DropEvent) {
+             path.extension()
+                 .is_some_and(|extension| extension == desktop_entry::EXTENSION)
+         })
++        .filter_map(|path| {
++            let installed = installed_entry(&path);
++            if installed.is_none() {
++                log::warn!("{} is not an installed application", path.display());
++            }
++            installed
++        })
+         .collect();
+     let shown = dock.shown_count(cx);
+     let drag = dock.drag.with(cx, Clone::clone);
+diff --git a/src/launcher.rs b/src/launcher.rs
+index abe1ddd..507a6a6 100644
+--- a/src/launcher.rs
++++ b/src/launcher.rs
+@@ -3,7 +3,10 @@ use std::{
+     process::{Command, Stdio},
+ };
+ 
+-use crate::{desktop_entry::DesktopEntry, util::systemd_scope::scope_arguments};
++use crate::{
++    desktop_entry::DesktopEntry,
++    util::{installed_entry::installed_entry, systemd_scope::scope_arguments},
++};
+ 
+ /// Starts the application `desktop_file` describes, off the UI thread. `setsid --fork` puts it in
+ /// a session and a systemd scope of its own and returns at once, so the app outlives the dock
+@@ -12,6 +15,13 @@ pub fn launch(desktop_file: PathBuf) {
+     let launcher = std::thread::Builder::new()
+         .name("crowndock-launch".into())
+         .spawn(move || {
++            let Some(desktop_file) = installed_entry(&desktop_file) else {
++                log::warn!(
++                    "{} is not an installed application; it does not run",
++                    desktop_file.display()
++                );
++                return;
++            };
+             let command = DesktopEntry::read(&desktop_file)
+                 .map(|entry| entry.command().map(|argv| (argv, entry.gpu)));
+             let Ok(Some((argv, gpu))) = command else {
+diff --git a/src/util.rs b/src/util.rs
+index e4f79b3..230df07 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -1,3 +1,4 @@
++pub mod installed_entry;
+ pub mod non_default_gpu;
+ pub mod systemd_scope;
+ pub mod uri;
+diff --git a/src/util/installed_entry.rs b/src/util/installed_entry.rs
+new file mode 100644
+index 0000000..8dee57e
+--- /dev/null
++++ b/src/util/installed_entry.rs
+@@ -0,0 +1,112 @@
++//! A `.desktop` file that the dock may pin and run.
++//!
++//! The dock runs the `Exec=` of a pinned file when the user clicks it. Thus a
++//! pinned file must be an installed application: a regular file in one of the
++//! applications folders, owned by the user or by root, that other users
++//! cannot change. A file in `~/Downloads` or `/tmp` is not one.
++
++use std::{
++    fs,
++    os::unix::fs::MetadataExt,
++    path::{Component, Path, PathBuf},
++};
++
++use super::xdg::application_dirs;
++
++const ROOT_UID: u32 = 0;
++const GROUP_OR_OTHERS_WRITE: u32 = 0o022;
++
++/// `path`, if it is an installed application.
++///
++/// The path itself must be in an applications folder. It can be a link, as
++/// the Flatpak exports are, but the file it resolves to must be trusted.
++pub fn installed_entry(path: &Path) -> Option<PathBuf> {
++    installed_in(path, &application_dirs())
++}
++
++fn installed_in(path: &Path, application_dirs: &[PathBuf]) -> Option<PathBuf> {
++    let plain = path
++        .components()
++        .all(|component| matches!(component, Component::RootDir | Component::Normal(_)));
++    let in_application_dir = application_dirs.iter().any(|dir| path.starts_with(dir));
++    let resolved = fs::canonicalize(path).ok()?;
++    (plain && in_application_dir && is_trusted_file(&resolved)).then(|| path.to_path_buf())
++}
++
++fn is_trusted_file(path: &Path) -> bool {
++    let Ok(metadata) = fs::metadata(path) else {
++        return false;
++    };
++    let owner_is_trusted = metadata.uid() == ROOT_UID || Some(metadata.uid()) == own_uid();
++    metadata.is_file() && owner_is_trusted && metadata.mode() & GROUP_OR_OTHERS_WRITE == 0
++}
++
++/// The user this process runs as: `/proc/self` belongs to it.
++fn own_uid() -> Option<u32> {
++    fs::metadata("/proc/self")
++        .ok()
++        .map(|metadata| metadata.uid())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::unix::fs::PermissionsExt;
++
++    use super::*;
++
++    fn scratch(name: &str) -> PathBuf {
++        let root = std::env::temp_dir().join(format!("crowndock-{name}-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&root);
++        fs::create_dir_all(root.join("applications")).expect("scratch folder");
++        fs::create_dir_all(root.join("Downloads")).expect("scratch folder");
++        root
++    }
++
++    fn entry(path: PathBuf) -> PathBuf {
++        fs::write(&path, "[Desktop Entry]\nExec=true\n").expect("write entry");
++        path
++    }
++
++    #[test]
++    fn only_an_installed_application_may_be_pinned() {
++        let root = scratch("installed");
++        let dirs = [root.join("applications")];
++
++        let installed = entry(root.join("applications/app.desktop"));
++        assert!(installed_in(&installed, &dirs).is_some());
++
++        let downloaded = entry(root.join("Downloads/Photo.desktop"));
++        assert_eq!(installed_in(&downloaded, &dirs), None);
++
++        let escaped = root.join("applications/../Downloads/Photo.desktop");
++        assert_eq!(installed_in(&escaped, &dirs), None);
++
++        let _ = fs::remove_dir_all(root);
++    }
++
++    #[test]
++    fn a_link_to_a_file_others_can_change_is_refused() {
++        let root = scratch("link");
++        let dirs = [root.join("applications")];
++        let shared = entry(root.join("Downloads/shared.desktop"));
++        fs::set_permissions(&shared, fs::Permissions::from_mode(0o666)).expect("chmod");
++        let link = root.join("applications/shared.desktop");
++        std::os::unix::fs::symlink(&shared, &link).expect("link");
++
++        assert_eq!(installed_in(&link, &dirs), None);
++
++        let _ = fs::remove_dir_all(root);
++    }
++
++    #[test]
++    fn an_entry_others_can_change_is_refused() {
++        let root = scratch("writable");
++        let dirs = [root.join("applications")];
++        let shared = entry(root.join("applications/shared.desktop"));
++        fs::set_permissions(&shared, fs::Permissions::from_mode(0o666)).expect("chmod");
++
++        assert_eq!(installed_in(&shared, &dirs), None);
++
++        let _ = fs::remove_dir_all(root);
++    }
++}
+diff --git a/src/util/uri.rs b/src/util/uri.rs
+index e5be9d1..ac03a59 100644
+--- a/src/util/uri.rs
++++ b/src/util/uri.rs
+@@ -4,11 +4,12 @@
+ use std::{
+     ffi::OsString,
+     os::unix::ffi::{OsStrExt, OsStringExt},
+-    path::{Path, PathBuf},
++    path::{Component, Path, PathBuf},
+ };
+ 
+ pub const URI_LIST: &str = "text/uri-list";
+ const FILE_SCHEME: &str = "file://";
++const LOCAL_HOST: &str = "localhost";
+ const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+ 
+ /// The local paths in a URI list, skipping comments and non-`file` URIs.
+@@ -20,11 +21,19 @@ pub fn file_paths(uri_list: &str) -> impl Iterator<Item = PathBuf> + '_ {
+         .filter_map(uri_to_path)
+ }
+ 
+-/// `file:///a%20b` or `file://localhost/a%20b` to `/a b`.
++/// `file:///a%20b` or `file://localhost/a%20b` to `/a b`. A URI with another
++/// host or with a `..` segment names no local path.
+ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+     let rest = uri.strip_prefix(FILE_SCHEME)?;
+-    let path = &rest[rest.find('/')?..];
+-    Some(PathBuf::from(OsString::from_vec(percent_decode(path))))
++    let (host, path) = rest.split_at(rest.find('/')?);
++    if !host.is_empty() && !host.eq_ignore_ascii_case(LOCAL_HOST) {
++        return None;
++    }
++    let path = PathBuf::from(OsString::from_vec(percent_decode(path)));
++    let goes_up = path
++        .components()
++        .any(|component| component == Component::ParentDir);
++    (!goes_up).then_some(path)
+ }
+ 
+ /// A one-entry URI list naming `path`.
+@@ -100,6 +109,20 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_remote_host_or_a_parent_folder_is_no_local_path() {
++        assert_eq!(uri_to_path("file://attacker.example/tmp/a.desktop"), None);
++        assert_eq!(
++            uri_to_path("file:///usr/share/applications/../../tmp/a"),
++            None
++        );
++        assert_eq!(uri_to_path("file:///usr/share/applications/%2E%2E/a"), None);
++        assert_eq!(
++            uri_to_path("file://LOCALHOST/a.desktop"),
++            Some(PathBuf::from("/a.desktop"))
++        );
++    }
++
+     #[test]
+     fn a_stray_percent_is_kept() {
+         assert_eq!(uri_to_path("file:///50%"), Some(PathBuf::from("/50%")));
+-- 
+2.54.0 (Apple Git-157)
+

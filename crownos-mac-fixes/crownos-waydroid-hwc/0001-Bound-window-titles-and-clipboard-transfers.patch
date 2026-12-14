@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] Bound window titles and clipboard transfers
+
+A long window title killed the HWC, and a host app could freeze or kill
+Android's display through the clipboard. Cut titles to 256 bytes and
+remove control and bidi characters. Give clipboard reads and writes a
+16 MiB cap and a timeout, write off the Wayland thread, and ignore
+SIGPIPE while writing.
+
+Fixes audit findings crownos-waydroid-hwc 1 and 2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ hwcomposer/Android.bp                |   1 +
+ hwcomposer/WaydroidClipboard.cpp     |  34 +++---
+ hwcomposer/bounded_io.cpp            | 167 +++++++++++++++++++++++++++
+ hwcomposer/bounded_io.h              |  44 +++++++
+ hwcomposer/tests/bounded_io_test.cpp |  79 +++++++++++++
+ hwcomposer/wayland-hwc.cpp           |   8 +-
+ ndk/cmake/hwcomposer.cmake           |   1 +
+ 7 files changed, 319 insertions(+), 15 deletions(-)
+ create mode 100644 hwcomposer/bounded_io.cpp
+ create mode 100644 hwcomposer/bounded_io.h
+ create mode 100644 hwcomposer/tests/bounded_io_test.cpp
+
+diff --git a/hwcomposer/Android.bp b/hwcomposer/Android.bp
+index f057bda..ca5a039 100644
+--- a/hwcomposer/Android.bp
++++ b/hwcomposer/Android.bp
+@@ -45,6 +45,7 @@ cc_library_shared {
+         "libxkbcommon",
+     ],
+     srcs: [
++        "bounded_io.cpp",
+         "extension.cpp",
+         "gralloc_handler.cpp",
+         "hwcomposer.cpp",
+diff --git a/hwcomposer/WaydroidClipboard.cpp b/hwcomposer/WaydroidClipboard.cpp
+index 672a5c0..39382fd 100644
+--- a/hwcomposer/WaydroidClipboard.cpp
++++ b/hwcomposer/WaydroidClipboard.cpp
+@@ -23,8 +23,11 @@
+ #include <log/log.h>
+ #include <unistd.h>
+ #include <algorithm>
++#include <thread>
+ #include <vector>
+ 
++#include "bounded_io.h"
++
+ #include <wayland-client.h>
+ 
+ static const std::vector<std::string> MIME_TYPES = {
+@@ -37,12 +40,19 @@ static const std::vector<std::string> MIME_TYPES = {
+ 
+ static void data_source_handle_send(void *data, struct wl_data_source *, const char *mime_type, int fd) {
+     // An application wants to paste the clipboard contents
++    // The write runs on its own thread, so an app that reads slowly or never
++    // does not stop the Wayland thread.
+     const char *text = (const char *)data;
+-    if (std::find(MIME_TYPES.begin(), MIME_TYPES.end(), mime_type) != MIME_TYPES.end())
+-        write(fd, text, strlen((char *)text));
+-    else
++    if (std::find(MIME_TYPES.begin(), MIME_TYPES.end(), mime_type) == MIME_TYPES.end()) {
+         ALOGE("Destination client requested unsupported MIME type: %s", mime_type);
+-    close(fd);
++        close(fd);
++        return;
++    }
++    std::thread([fd, contents = std::string(text)] {
++        if (!bounded_io::write_all(fd, contents, bounded_io::CLIPBOARD_TIMEOUT_MS))
++            ALOGW("clipboard: the pasting app did not take the text");
++        close(fd);
++    }).detach();
+ }
+ 
+ static void data_source_handle_cancelled(void *data, struct wl_data_source *source) {
+@@ -77,15 +87,11 @@ static void read_selection(struct display *display, struct wl_data_offer *offer,
+      */
+     wl_display_roundtrip(display->display);
+ 
+-    // Read the clipboard contents
+-    display->clipboard.clear();
+-    while (true) {
+-        char buf[1024];
+-        ssize_t n = read(fds[0], buf, sizeof(buf));
+-        if (n <= 0)
+-            break;
+-        display->clipboard.append(buf, n);
+-    }
++    // Read the clipboard contents. A limit on time and size keeps an app that
++    // never closes the pipe, or that writes without end, from stopping input.
++    if (!bounded_io::read_all(fds[0], display->clipboard, bounded_io::MAX_CLIPBOARD_BYTES,
++                              bounded_io::CLIPBOARD_TIMEOUT_MS))
++        ALOGW("clipboard: the host clipboard was too slow or too large");
+ 
+     close(fds[0]);
+     wl_data_offer_destroy(offer);
+@@ -169,6 +175,8 @@ WaydroidClipboard::WaydroidClipboard(struct display* display)
+ 
+ // Methods from ::vendor::waydroid::clipboard::V1_0::IWaydroidClipboard follow.
+ Return<void> WaydroidClipboard::sendClipboardData(const hidl_string& in) {
++    if (in.size() > bounded_io::MAX_CLIPBOARD_BYTES)
++        return Void();
+     mDisplay->clipboard = in;
+ 
+     if (!mDisplay->data_device)
+diff --git a/hwcomposer/bounded_io.cpp b/hwcomposer/bounded_io.cpp
+new file mode 100644
+index 0000000..52a0301
+--- /dev/null
++++ b/hwcomposer/bounded_io.cpp
+@@ -0,0 +1,167 @@
++/*
++ * Copyright (C) 2026 CrownOS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "bounded_io.h"
++
++#include <cerrno>
++#include <cstdint>
++#include <chrono>
++#include <csignal>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++namespace bounded_io {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++int remaining_ms(Clock::time_point deadline) {
++    auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
++    return left > 0 ? static_cast<int>(left) : 0;
++}
++
++bool wait_for(int fd, short events, Clock::time_point deadline) {
++    struct pollfd pfd = {fd, events, 0};
++    while (true) {
++        int ready = poll(&pfd, 1, remaining_ms(deadline));
++        if (ready > 0)
++            return true;
++        if (ready == 0 || errno != EINTR)
++            return false;
++    }
++}
++
++void set_nonblocking(int fd) {
++    int flags = fcntl(fd, F_GETFL);
++    if (flags >= 0)
++        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++}
++
++// Blocks SIGPIPE in this thread for the life of the guard and takes back a
++// SIGPIPE that a write to a closed pipe made, so no other thread sees it.
++class SigpipeGuard {
++public:
++    SigpipeGuard() {
++        sigemptyset(&mPipe);
++        sigaddset(&mPipe, SIGPIPE);
++        sigpending(&mPending);
++        mWasPending = sigismember(&mPending, SIGPIPE) == 1;
++        pthread_sigmask(SIG_BLOCK, &mPipe, &mOld);
++    }
++
++    ~SigpipeGuard() {
++        sigset_t pending;
++        sigpending(&pending);
++        if (!mWasPending && sigismember(&pending, SIGPIPE) == 1) {
++            struct timespec now = {0, 0};
++            sigtimedwait(&mPipe, nullptr, &now);
++        }
++        pthread_sigmask(SIG_SETMASK, &mOld, nullptr);
++    }
++
++private:
++    sigset_t mPipe;
++    sigset_t mOld;
++    sigset_t mPending;
++    bool mWasPending;
++};
++
++}  // namespace
++
++bool write_all(int fd, const std::string &data, int timeout_ms) {
++    SigpipeGuard guard;
++    set_nonblocking(fd);
++    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
++    size_t written = 0;
++    while (written < data.size()) {
++        ssize_t n = write(fd, data.data() + written, data.size() - written);
++        if (n > 0) {
++            written += static_cast<size_t>(n);
++            continue;
++        }
++        if (n < 0 && errno == EINTR)
++            continue;
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_for(fd, POLLOUT, deadline))
++            continue;
++        return false;
++    }
++    return true;
++}
++
++bool read_all(int fd, std::string &out, size_t max_bytes, int timeout_ms) {
++    set_nonblocking(fd);
++    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
++    out.clear();
++    char buffer[4096];
++    while (true) {
++        ssize_t n = read(fd, buffer, sizeof(buffer));
++        if (n == 0)
++            return true;
++        if (n > 0) {
++            if (out.size() + static_cast<size_t>(n) > max_bytes)
++                break;
++            out.append(buffer, static_cast<size_t>(n));
++            continue;
++        }
++        if (errno == EINTR)
++            continue;
++        if ((errno == EAGAIN || errno == EWOULDBLOCK) && wait_for(fd, POLLIN, deadline))
++            continue;
++        break;
++    }
++    out.clear();
++    return false;
++}
++
++std::string safe_title(const char *title, size_t max_bytes) {
++    std::string kept;
++    if (!title)
++        return kept;
++    const unsigned char *at = reinterpret_cast<const unsigned char *>(title);
++    while (*at) {
++        size_t length = *at < 0x80 ? 1 : (*at >> 5) == 0x6 ? 2 : (*at >> 4) == 0xe ? 3 : (*at >> 3) == 0x1e ? 4 : 0;
++        if (length == 0) {
++            ++at;
++            continue;
++        }
++        size_t i = 1;
++        while (i < length && (at[i] & 0xc0) == 0x80)
++            ++i;
++        if (i < length) {
++            at += i;
++            continue;
++        }
++        uint32_t code = length == 1 ? at[0]
++                      : length == 2 ? ((at[0] & 0x1f) << 6) | (at[1] & 0x3f)
++                      : length == 3 ? ((at[0] & 0x0f) << 12) | ((at[1] & 0x3f) << 6) | (at[2] & 0x3f)
++                                    : ((at[0] & 0x07) << 18) | ((at[1] & 0x3f) << 12) | ((at[2] & 0x3f) << 6) | (at[3] & 0x3f);
++        bool control = code < 0x20 || (code >= 0x7f && code < 0xa0);
++        bool bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code == 0x200e || code == 0x200f || code == 0x061c;
++        if (!control && !bidi) {
++            if (kept.size() + length > max_bytes)
++                break;
++            kept.append(reinterpret_cast<const char *>(at), length);
++        }
++        at += length;
++    }
++    return kept;
++}
++
++}  // namespace bounded_io
+diff --git a/hwcomposer/bounded_io.h b/hwcomposer/bounded_io.h
+new file mode 100644
+index 0000000..4042dcb
+--- /dev/null
++++ b/hwcomposer/bounded_io.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 CrownOS
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <string>
++
++namespace bounded_io {
++
++// The most clipboard bytes that go in either direction.
++constexpr size_t MAX_CLIPBOARD_BYTES = 16 * 1024 * 1024;
++// How long a host app may take to give or take the clipboard.
++constexpr int CLIPBOARD_TIMEOUT_MS = 2000;
++// The longest window title sent to the compositor. libwayland drops the whole
++// connection for a request larger than its 4096-byte buffer.
++constexpr size_t MAX_TITLE_BYTES = 256;
++
++// Writes all of `data` to `fd` until `timeout_ms` has passed. A closed reader
++// gives false and no SIGPIPE.
++bool write_all(int fd, const std::string &data, int timeout_ms);
++
++// Reads `fd` to its end into `out`, until `max_bytes` or `timeout_ms`. False
++// when the limit or the timeout stopped the read; `out` is then cleared.
++bool read_all(int fd, std::string &out, size_t max_bytes, int timeout_ms);
++
++// `title` without control and bidi-override characters, cut on a UTF-8
++// boundary to at most `max_bytes`.
++std::string safe_title(const char *title, size_t max_bytes = MAX_TITLE_BYTES);
++
++}  // namespace bounded_io
+diff --git a/hwcomposer/tests/bounded_io_test.cpp b/hwcomposer/tests/bounded_io_test.cpp
+new file mode 100644
+index 0000000..b12a47f
+--- /dev/null
++++ b/hwcomposer/tests/bounded_io_test.cpp
+@@ -0,0 +1,79 @@
++// Host test for bounded_io: g++ -std=c++17 -I.. bounded_io_test.cpp ../bounded_io.cpp -pthread
++#include "bounded_io.h"
++
++#include <cassert>
++#include <csignal>
++#include <cstdio>
++#include <unistd.h>
++
++using namespace bounded_io;
++
++static void a_closed_reader_gives_false_and_no_sigpipe() {
++    int fds[2];
++    assert(pipe(fds) == 0);
++    close(fds[0]);
++    assert(!write_all(fds[1], "text", 100));
++    close(fds[1]);
++}
++
++static void a_reader_that_never_reads_times_out() {
++    int fds[2];
++    assert(pipe(fds) == 0);
++    std::string large(1 << 20, 'x');
++    assert(!write_all(fds[1], large, 200));
++    close(fds[0]);
++    close(fds[1]);
++}
++
++static void a_writer_that_never_closes_times_out() {
++    int fds[2];
++    assert(pipe(fds) == 0);
++    assert(write(fds[1], "partial", 7) == 7);
++    std::string out;
++    assert(!read_all(fds[0], out, MAX_CLIPBOARD_BYTES, 200));
++    assert(out.empty());
++    close(fds[0]);
++    close(fds[1]);
++}
++
++static void a_read_stops_at_the_size_limit() {
++    int fds[2];
++    assert(pipe(fds) == 0);
++    std::string data(8000, 'y');
++    assert(write(fds[1], data.data(), data.size()) == static_cast<ssize_t>(data.size()));
++    close(fds[1]);
++    std::string out;
++    assert(!read_all(fds[0], out, 4096, 200));
++    close(fds[0]);
++}
++
++static void a_whole_read_is_kept() {
++    int fds[2];
++    assert(pipe(fds) == 0);
++    assert(write(fds[1], "hello", 5) == 5);
++    close(fds[1]);
++    std::string out;
++    assert(read_all(fds[0], out, MAX_CLIPBOARD_BYTES, 200));
++    assert(out == "hello");
++    close(fds[0]);
++}
++
++static void titles_are_cut_and_cleaned() {
++    std::string long_title(65000, 'a');
++    assert(safe_title(long_title.c_str()).size() == MAX_TITLE_BYTES);
++    assert(safe_title("Sign\nin\xe2\x80\xae") == "Signin");
++    assert(safe_title("café", 4) == "caf");
++    assert(safe_title("café", 5) == "café");
++    assert(safe_title(nullptr).empty());
++}
++
++int main() {
++    a_closed_reader_gives_false_and_no_sigpipe();
++    a_reader_that_never_reads_times_out();
++    a_writer_that_never_closes_times_out();
++    a_read_stops_at_the_size_limit();
++    a_whole_read_is_kept();
++    titles_are_cut_and_cleaned();
++    std::puts("bounded_io: all tests passed");
++    return 0;
++}
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index c75d93c..9bc810c 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "hwcomposer.h"
+ #include "egl-tools.h"
++#include "bounded_io.h"
+ 
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -404,11 +405,14 @@ void window::set_maximize(bool enabled) {
+ }
+ 
+ void window::set_title(const char* title) {
++    // An Android app chooses its title. A title larger than the libwayland
++    // buffer kills the connection, so it is cut and cleaned first.
++    std::string safe = bounded_io::safe_title(title);
+     if (xdg_toplevel) {
+-        xdg_toplevel_set_title(xdg_toplevel, title);
++        xdg_toplevel_set_title(xdg_toplevel, safe.c_str());
+     } else {
+         assert(shell_surface);
+-        wl_shell_surface_set_title(shell_surface, title);
++        wl_shell_surface_set_title(shell_surface, safe.c_str());
+     }
+ }
+ 
+diff --git a/ndk/cmake/hwcomposer.cmake b/ndk/cmake/hwcomposer.cmake
+index b381550..5f902cb 100644
+--- a/ndk/cmake/hwcomposer.cmake
++++ b/ndk/cmake/hwcomposer.cmake
+@@ -9,6 +9,7 @@ wayland_scan("${HWC_SOURCE_DIR}/wayland-android.xml" client-header
+     "${HWC_GENERATED_DIR}/wayland-android-client-protocol.h")
+ 
+ set(HWC_SOURCES
++    bounded_io.cpp
+     extension.cpp
+     gralloc_handler.cpp
+     hwcomposer.cpp
+-- 
+2.54.0 (Apple Git-157)
+

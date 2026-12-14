@@ -1,0 +1,550 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: join saved networks with their own security, save only
+ changed keys
+
+A louder open access point with the same name made a saved WPA network
+look open, and NetworkManager then replaced its profile. Use the
+security of the saved profile for a known network.
+
+A queued save wrote the whole section 200 ms later and put back a grant
+that the compositor had refused meanwhile. Queue only the changed keys
+and set them on the file as it is at write time.
+
+Fixes audit findings crownos-settings 1 and 2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/config.rs       |  20 +++-
+ src/net/wifi.rs     |  76 +++++++++++++--
+ src/util/persist.rs | 232 +++++++++++++++++++++++++++++++++++++-------
+ 3 files changed, 278 insertions(+), 50 deletions(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index 671d557..006582d 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -21,12 +21,12 @@
+ use std::fmt::Debug;
+ 
+ use crownconfig::{SectionWatch, watch_section};
+-use crownos_config::Key;
+ use crownos_config::schema::{
+     Agents, Android, AppActions, Appearance, Bluetooth, Camera, Compositor, ContextAccess, Display,
+     Glass, Inference, Input, Keybinds, Lock, Power, Screenshot, Sound, Theme, VisualContext, Voice,
+     Wifi,
+ };
++use crownos_config::{DynSection, Key};
+ use crownui::prelude::{Cx, Runtime, Signal};
+ use serde::Serialize;
+ use serde::de::DeserializeOwned;
+@@ -38,7 +38,16 @@ use crate::util::{persist, strict_section};
+ /// One settings section: a schema struct stored in exactly one RON file, plus
+ /// the knowledge of which [`Settings`] signal holds it.
+ pub trait Section:
+-    Default + Clone + PartialEq + Debug + Serialize + DeserializeOwned + Send + Sync + 'static
++    DynSection
++    + Default
++    + Clone
++    + PartialEq
++    + Debug
++    + Serialize
++    + DeserializeOwned
++    + Send
++    + Sync
++    + 'static
+ {
+     /// The section name, i.e. the file is `<config dir>/<NAME>.ron`.
+     const NAME: &'static str;
+@@ -80,15 +89,16 @@ impl Settings {
+     /// other app's watcher for nothing.
+     pub fn update<S: Section>(self, runtime: &mut Runtime, edit: impl FnOnce(&mut S)) {
+         let slot = S::slot(self);
+-        let mut next = slot.with_untracked(runtime, Clone::clone);
++        let before = slot.with_untracked(runtime, Clone::clone);
++        let mut next = before.clone();
+         edit(&mut next);
+-        if slot.with_untracked(runtime, |current| *current != next) {
++        if before != next {
+             if strict_section::is_strict(S::NAME)
+                 && strict_section::problem_with::<S>(S::NAME).is_some()
+             {
+                 return;
+             }
+-            persist::save(S::NAME, next.clone());
++            persist::save(S::NAME, &before, &next);
+             slot.set(runtime, next);
+         }
+     }
+diff --git a/src/net/wifi.rs b/src/net/wifi.rs
+index 6b26569..22f5b25 100644
+--- a/src/net/wifi.rs
++++ b/src/net/wifi.rs
+@@ -76,7 +76,8 @@ use crownui::prelude::{Cx, Signal};
+ use futures_util::StreamExt;
+ use nmrs::models::{
+     ActiveConnection, ActiveConnectionState, NetworkEvent, NetworkEventStream, NetworkSnapshot,
+-    SavedConnection, SecurityFeatures, SettingsPatch, WifiNetworkGroup, WifiSecurity,
++    SavedConnection, SecurityFeatures, SettingsPatch, SettingsSummary, WifiKeyMgmt,
++    WifiNetworkGroup, WifiSecurity,
+ };
+ use nmrs::{ConnectionError, NetworkManager};
+ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+@@ -787,6 +788,10 @@ struct Candidate {
+     weak: bool,
+     /// Some saved profile matches this network.
+     known: bool,
++    /// Whether the saved profile asks for a key; `None` without a profile.
++    /// For a known network this, and not the scan, says how to join: anyone
++    /// can broadcast an open network with the same name.
++    saved_secured: Option<bool>,
+     /// This adapter is on this network.
+     active: bool,
+     /// The saved profile's uuid, empty when the group named none.
+@@ -812,15 +817,7 @@ fn derive_snapshot(raw: &NetworkSnapshot) -> WifiSnapshot {
+ 
+     for candidate in merge_by_ssid(groups.iter().map(|group| candidate(raw, group))) {
+         if candidate.known {
+-            known.push(KnownNetwork {
+-                ssid: candidate.ssid,
+-                uuid: candidate.uuid,
+-                strength: candidate.strength,
+-                secured: candidate.secured,
+-                weak: candidate.weak,
+-                joined: candidate.active,
+-                auto_join: candidate.auto_join,
+-            });
++            known.push(known_row(candidate));
+         } else if !candidate.active {
+             // The joined network is drawn by the current-network card, so it
+             // must not also appear in the list of things to join.
+@@ -846,6 +843,34 @@ fn derive_snapshot(raw: &NetworkSnapshot) -> WifiSnapshot {
+     }
+ }
+ 
++/// The row of a saved network. Its security is the saved profile's when there
++/// is one, so an open network with the same name cannot make the join open.
++fn known_row(candidate: Candidate) -> KnownNetwork {
++    KnownNetwork {
++        ssid: candidate.ssid,
++        uuid: candidate.uuid,
++        strength: candidate.strength,
++        secured: candidate.saved_secured.unwrap_or(candidate.secured),
++        weak: candidate.weak,
++        joined: candidate.active,
++        auto_join: candidate.auto_join,
++    }
++}
++
++/// Whether a saved Wi-Fi profile asks for a key, or `None` when it is not a
++/// Wi-Fi profile.
++fn saved_security(profile: &SavedConnection) -> Option<bool> {
++    match &profile.summary {
++        SettingsSummary::Wifi { security, .. } => Some(security.as_ref().is_some_and(|security| {
++            !matches!(
++                security.key_mgmt,
++                WifiKeyMgmt::None | WifiKeyMgmt::Owe | WifiKeyMgmt::OweTransitionMode
++            )
++        })),
++        _ => None,
++    }
++}
++
+ /// Everything one adapter's view of one network contributes to its row.
+ fn candidate(raw: &NetworkSnapshot, group: &WifiNetworkGroup) -> Candidate {
+     let security = &group.strongest.security;
+@@ -855,6 +880,7 @@ fn candidate(raw: &NetworkSnapshot, group: &WifiNetworkGroup) -> Candidate {
+         secured: !security.is_open(),
+         weak: is_weak_security(security),
+         known: group.known,
++        saved_secured: saved_profile(raw, group).and_then(saved_security),
+         active: group.active,
+         uuid: group
+             .saved_profiles
+@@ -904,6 +930,7 @@ fn merge_by_ssid(candidates: impl IntoIterator<Item = Candidate>) -> Vec<Candida
+             row.weak = candidate.weak;
+         }
+         row.known |= candidate.known;
++        row.saved_secured = row.saved_secured.or(candidate.saved_secured);
+         row.active |= candidate.active;
+         if row.uuid.is_empty() {
+             row.uuid = candidate.uuid;
+@@ -1239,12 +1266,41 @@ mod tests {
+             secured: true,
+             weak: false,
+             known: !uuid.is_empty(),
++            saved_secured: (!uuid.is_empty()).then_some(true),
+             active,
+             uuid: uuid.to_owned(),
+             auto_join: true,
+         }
+     }
+ 
++    #[test]
++    fn a_louder_open_twin_does_not_make_a_saved_secured_network_open() {
++        let saved = seen("Home", 40, "uuid-home", false);
++        let twin = Candidate {
++            secured: false,
++            weak: true,
++            known: false,
++            saved_secured: None,
++            uuid: String::new(),
++            ..seen("Home", 80, "", false)
++        };
++        let merged = merge_by_ssid([twin, saved]);
++        let [row] = merged.as_slice() else {
++            panic!("one row for one name: {merged:?}");
++        };
++        let known = known_row(row.clone());
++        assert!(known.secured);
++        let snapshot = WifiSnapshot {
++            known: vec![known],
++            ..WifiSnapshot::default()
++        };
++        assert_eq!(
++            credentials_for(Some(&snapshot), "Home", None),
++            WifiSecurity::WpaPsk { psk: String::new() },
++            "the join uses the stored secret, which nmrs never deletes"
++        );
++    }
++
+     // --- MARK: Ordering ---
+ 
+     #[test]
+diff --git a/src/util/persist.rs b/src/util/persist.rs
+index 9363b5d..50d5a25 100644
+--- a/src/util/persist.rs
++++ b/src/util/persist.rs
+@@ -24,59 +24,92 @@
+ //! [`flush`] exists for the one moment that matters — the window closing,
+ //! where a write still in the queue would be a setting the user changed and
+ //! then lost.
++//!
++//! ## Keys, not sections
++//!
++//! A queued write holds only the keys the user changed, and the writer reads
++//! the file again just before it writes them. Other programs write the same
++//! files: the compositor writes a refusal to `context_access.ron` when the
++//! user answers its prompt. A whole section queued 200 ms earlier would put
++//! the old grant back.
+ 
+-use std::collections::HashMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::sync::OnceLock;
+ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
+ use std::thread;
+ use std::time::{Duration, Instant};
+ 
++use crownos_config::DynSection;
+ use serde::Serialize;
+ use serde::de::DeserializeOwned;
+ 
++use crate::util::strict_section;
++
+ /// How long a section's write waits for a better one to replace it.
+ ///
+ /// Long enough to swallow a drag, short enough that letting go of a slider and
+ /// reaching for the window's close button cannot outrun it.
+ const DEBOUNCE: Duration = Duration::from_millis(200);
+ 
+-/// A write, with the value it is going to write already owned by it.
+-type Write = Box<dyn FnOnce() + Send>;
++/// The RON text of each key that an edit changed.
++type Edits = BTreeMap<&'static str, String>;
++
++/// Writes the edits of one section.
++type Write = Box<dyn FnOnce(&Edits) + Send>;
++
++/// The edits queued for one section, and how to write them.
++struct Pending {
++    edits: Edits,
++    write: Write,
++}
+ 
+ enum Job {
+     Save {
+         section: &'static str,
++        edits: Edits,
+         write: Write,
+     },
+     /// Write everything queued now, and say when that is done.
+     Flush(mpsc::SyncSender<()>),
+ }
+ 
+-/// Queues `value` to be written to `section`, replacing anything already
+-/// queued for it.
+-///
+-/// Takes the value rather than a reference because the write happens later, on
+-/// another thread: a section is a handful of fields, and one clone per edit is
+-/// nothing next to the serialisation it replaces on the UI thread.
+-pub fn save<S: Serialize + DeserializeOwned + Default + Send + 'static>(
+-    section: &'static str,
+-    value: S,
+-) {
++/// Queues the keys that differ between `before` and `after`. The edits
++/// merge with the edits already queued for that section.
++pub fn save<S>(section: &'static str, before: &S, after: &S)
++where
++    S: DynSection + Serialize + DeserializeOwned + Default + PartialEq + 'static,
++{
++    let edits = changed_keys(before, after);
++    if edits.is_empty() {
++        return;
++    }
++    let write: Write = Box::new(move |edits| write_now::<S>(section, edits));
+     let Some(writer) = writer() else {
+-        return write_now(section, &value);
+-    };
+-
+-    let job = Job::Save {
+-        section,
+-        write: Box::new(move || write_now(section, &value)),
++        return write(&edits);
+     };
+ 
+     // The writer thread is gone. A stutter is better than a lost setting.
+-    if let Err(SendError(Job::Save { write, .. })) = writer.send(job) {
+-        write();
++    if let Err(SendError(Job::Save { edits, write, .. })) = writer.send(Job::Save {
++        section,
++        edits,
++        write,
++    }) {
++        write(&edits);
+     }
+ }
+ 
++/// The RON text of each key whose value is different in `after`.
++fn changed_keys<S: DynSection>(before: &S, after: &S) -> Edits {
++    after
++        .key_names()
++        .iter()
++        .filter_map(|&key| {
++            let text = after.get_ron(key).ok()?;
++            (before.get_ron(key).ok().as_ref() != Some(&text)).then_some((key, text))
++        })
++        .collect()
++}
++
+ /// Writes everything still queued, and waits for it to be on disk.
+ ///
+ /// Call this before the process ends. Everything else is fire and forget.
+@@ -112,7 +145,7 @@ fn writer() -> Option<&'static Sender<Job>> {
+ }
+ 
+ fn run(jobs: &Receiver<Job>) {
+-    let mut pending: HashMap<&'static str, Write> = HashMap::new();
++    let mut pending: HashMap<&'static str, Pending> = HashMap::new();
+     // When the writes currently queued are due. `None` means none are.
+     let mut due: Option<Instant> = None;
+ 
+@@ -131,11 +164,23 @@ fn run(jobs: &Receiver<Job>) {
+         };
+ 
+         match job {
+-            Some(Job::Save { section, write }) => {
++            Some(Job::Save {
++                section,
++                edits,
++                write,
++            }) => {
+                 // The deadline is set by the *first* write of a run and not
+                 // pushed back by the ones after it, so a drag that never
+                 // pauses still reaches the disk every `DEBOUNCE`.
+-                pending.insert(section, write);
++                match pending.get_mut(section) {
++                    Some(queued) => {
++                        queued.edits.extend(edits);
++                        queued.write = write;
++                    }
++                    None => {
++                        pending.insert(section, Pending { edits, write });
++                    }
++                }
+                 due.get_or_insert_with(|| Instant::now() + DEBOUNCE);
+             }
+             Some(Job::Flush(done)) => {
+@@ -149,31 +194,71 @@ fn run(jobs: &Receiver<Job>) {
+     }
+ }
+ 
+-fn write_all(pending: &mut HashMap<&'static str, Write>) {
+-    for (_, write) in pending.drain() {
+-        write();
++fn write_all(pending: &mut HashMap<&'static str, Pending>) {
++    for (_, Pending { edits, write }) in pending.drain() {
++        write(&edits);
+     }
+ }
+ 
++/// Reads the section as it is now on disk, sets the edited keys and saves it.
++///
+ /// Saving is best effort: a read-only config directory should not take the
+-/// window down, but it should not fail silently either.
++/// window down, but it should not fail silently either. A strict section that
++/// does not parse is not written.
+ ///
+ /// A test only ever writes into a scratch `CROWN_CONFIG_DIR` it chose: one
+ /// without would rewrite the user's own settings.
+-fn write_now<S: Serialize + DeserializeOwned + Default>(section: &str, value: &S) {
++fn write_now<S>(section: &str, edits: &Edits)
++where
++    S: DynSection + Serialize + DeserializeOwned + Default + PartialEq,
++{
+     if cfg!(test) && std::env::var_os(crownos_config::CONFIG_DIR_ENV).is_none() {
+         return;
+     }
+-    if let Err(err) = crownos_config::save(section, value) {
+-        eprintln!("crownsettings: could not save {section}.ron: {err}");
++    let current: S = if strict_section::is_strict(section) {
++        match crownos_config::load_strict(section) {
++            Ok(current) => current,
++            Err(err) => {
++                return eprintln!("crownsettings: did not save {section}.ron: {err}");
++            }
++        }
++    } else {
++        crownos_config::load(section)
++    };
++    match with_edits(current, edits) {
++        Ok(Some(edited)) => {
++            if let Err(err) = crownos_config::save(section, &edited) {
++                eprintln!("crownsettings: could not save {section}.ron: {err}");
++            }
++        }
++        Ok(None) => {}
++        Err(err) => eprintln!("crownsettings: did not save {section}.ron: {err}"),
++    }
++}
++
++/// `current` with the edits set, or `None` when that changes nothing.
++fn with_edits<S: DynSection + PartialEq>(
++    current: S,
++    edits: &Edits,
++) -> Result<Option<S>, crownos_config::PatchError> {
++    let mut edited = current;
++    let mut changed = false;
++    for (key, text) in edits {
++        if edited.get_ron(key)? != *text {
++            edited.set_ron(key, text)?;
++            changed = true;
++        }
+     }
++    Ok(changed.then_some(edited))
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::sync::Arc;
+     use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::{Arc, Mutex};
++
++    use crownos_config::schema::{ContextAccess, Grant};
+ 
+     /// Drives [`run`] on its own thread, with no globals and no files: what is
+     /// worth asserting here is which writes happen and how many, not what they
+@@ -199,12 +284,31 @@ mod tests {
+         }
+ 
+         fn save(&self, section: &'static str, count: &Arc<AtomicUsize>) {
+-            let count = Arc::clone(count);
+-            let write = Box::new(move || {
++            self.save_key(section, "key", count, &Arc::default());
++        }
++
++        /// Queues one edited key. `written` gets the keys of the write.
++        fn save_key(
++            &self,
++            section: &'static str,
++            key: &'static str,
++            count: &Arc<AtomicUsize>,
++            written: &Arc<Mutex<Vec<&'static str>>>,
++        ) {
++            let (count, written) = (Arc::clone(count), Arc::clone(written));
++            let write: Write = Box::new(move |edits| {
+                 count.fetch_add(1, Ordering::SeqCst);
++                if let Ok(mut written) = written.lock() {
++                    written.extend(edits.keys());
++                }
+             });
++            let edits = Edits::from([(key, "true".to_owned())]);
+             self.jobs()
+-                .send(Job::Save { section, write })
++                .send(Job::Save {
++                    section,
++                    edits,
++                    write,
++                })
+                 .expect("the writer thread is alive");
+         }
+ 
+@@ -274,6 +378,64 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn edits_of_two_keys_in_one_run_are_both_written() {
++        let harness = Harness::new();
++        let writes = Arc::new(AtomicUsize::new(0));
++        let written = Arc::default();
++
++        harness.save_key("display", "brightness", &writes, &written);
++        harness.save_key("display", "night_light", &writes, &written);
++        harness.flush();
++
++        assert_eq!(writes.load(Ordering::SeqCst), 1);
++        assert_eq!(
++            *written.lock().expect("not poisoned"),
++            ["brightness", "night_light"]
++        );
++        harness.shutdown();
++    }
++
++    #[test]
++    fn a_queued_edit_does_not_bring_back_a_grant_refused_meanwhile() {
++        let notes = "sandbox:flatpak/org.example.Notes".to_owned();
++        let shown = ContextAccess {
++            grants: [(notes.clone(), Grant::default())].into(),
++            ..ContextAccess::default()
++        };
++        let mut edited = shown.clone();
++        edited.ask_on_first_use = false;
++        let edits = changed_keys(&shown, &edited);
++        assert_eq!(
++            edits.keys().copied().collect::<Vec<_>>(),
++            ["ask_on_first_use"]
++        );
++
++        // The compositor writes the refusal before the queued edit is written.
++        let on_disk = ContextAccess {
++            denied: vec![notes.clone()],
++            ..ContextAccess::default()
++        };
++        let written = with_edits(on_disk, &edits)
++            .expect("valid edits")
++            .expect("the edit changes the file");
++
++        assert!(!written.ask_on_first_use);
++        assert_eq!(written.denied, [notes]);
++        assert!(written.grants.is_empty());
++    }
++
++    #[test]
++    fn an_edit_already_on_disk_writes_nothing() {
++        let edited = ContextAccess {
++            ask_on_first_use: false,
++            ..ContextAccess::default()
++        };
++        let edits = changed_keys(&ContextAccess::default(), &edited);
++
++        assert!(matches!(with_edits(edited, &edits), Ok(None)));
++    }
++
+     #[test]
+     fn flushing_twice_writes_once() {
+         let harness = Harness::new();
+-- 
+2.54.0 (Apple Git-157)
+

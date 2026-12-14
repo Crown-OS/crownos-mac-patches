@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(contextd): forget a window that turns private or excluded
+
+A window that became private or excluded after it opened was still
+read. Forget it at once, as if it closed.
+
+Fixes audit finding crownos-visual-context-engine 1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/crown-contextd/src/pipeline.rs | 93 ++++++++++++++++++++++++---
+ 1 file changed, 84 insertions(+), 9 deletions(-)
+
+diff --git a/crates/crown-contextd/src/pipeline.rs b/crates/crown-contextd/src/pipeline.rs
+index d9fc629..1aed54f 100644
+--- a/crates/crown-contextd/src/pipeline.rs
++++ b/crates/crown-contextd/src/pipeline.rs
+@@ -220,8 +220,17 @@ impl Worker {
+             shared.observations_dropped += 1;
+             return;
+         }
++        let dropped_window = match &observation.kind {
++            ObservationKind::WindowOpened(record) | ObservationKind::WindowChanged(record) => {
++                Some((observation.t, record.ident.clone()))
++            }
++            _ => None,
++        };
+         let Some(observation) = self.admit(&shared, observation) else {
+             shared.observations_dropped += 1;
++            if let Some((t, window)) = dropped_window {
++                self.forget_window(&mut shared, t, &window);
++            }
+             return;
+         };
+         if self.agent_windows.actor_of(&observation) == Actor::Agent {
+@@ -351,18 +360,25 @@ impl Worker {
+             app_key,
+             t_end: observation.t,
+         });
+-        if let Some(window) = observation.window()
+-            && shared.engine.window(window).is_some()
+-        {
+-            let handed_to_agent =
+-                Observation::new(observation.t, ObservationKind::WindowClosed(window.clone()));
+-            for event in shared.engine.ingest(&handed_to_agent) {
+-                self.handle(shared, event);
+-            }
+-            self.capture_output.forget_window(window);
++        if let Some(window) = observation.window() {
++            self.forget_window(shared, observation.t, window);
+         }
+     }
+ 
++    /// Closes what the engine knows of a window it may no longer look at: a window handed to
++    /// an agent, or one that became private or excluded. Later text, frames, focus and input
++    /// of the window then find no record and are dropped.
++    fn forget_window(&mut self, shared: &mut Shared, t: Timestamp, window: &WindowIdent) {
++        if shared.engine.window(window).is_none() {
++            return;
++        }
++        let closed = Observation::new(t, ObservationKind::WindowClosed(window.clone()));
++        for event in shared.engine.ingest(&closed) {
++            self.handle(shared, event);
++        }
++        self.capture_output.forget_window(window);
++    }
++
+     /// The policy's say: whole observations dropped for excluded windows, text stripped for
+     /// sensitive ones.
+     fn admit(&self, shared: &Shared, observation: Observation) -> Option<Observation> {
+@@ -861,6 +877,65 @@ mod tests {
+         let _ = std::fs::remove_dir_all(state_dir);
+     }
+ 
++    #[test]
++    fn a_window_that_turns_private_or_excluded_is_no_longer_read() {
++        for (name, sensitivity) in [
++            (
++                "private",
++                context_core::Sensitivity {
++                    private_browsing: true,
++                    ..Default::default()
++                },
++            ),
++            (
++                "excluded",
++                context_core::Sensitivity {
++                    excluded: true,
++                    ..Default::default()
++                },
++            ),
++        ] {
++            let state_dir =
++                std::env::temp_dir().join(format!("crown-contextd-{name}-{}", std::process::id()));
++            let writer = Writer::spawn(Store::open_dir(&state_dir).unwrap()).unwrap();
++            let shared = Arc::new(Mutex::new(Shared::new(true)));
++            let mut worker = worker_with(&shared, &writer);
++            let window = WindowIdent("w".into());
++            let record = |sensitivity| WindowRecord {
++                ident: window.clone(),
++                app_id: "org.mozilla.firefox".into(),
++                title: "Mozilla Firefox".into(),
++                sensitivity,
++                ..WindowRecord::default()
++            };
++            worker.observe(Observation::new(
++                Timestamp::from_secs(1),
++                ObservationKind::WindowOpened(record(context_core::Sensitivity::default())),
++            ));
++            worker.observe(text(&["plain notes"], None));
++            assert_eq!(shared.lock().unwrap().observations_dropped, 0, "{name}");
++
++            worker.observe(Observation::new(
++                Timestamp::from_secs(2),
++                ObservationKind::WindowChanged(record(sensitivity)),
++            ));
++            assert!(
++                shared.lock().unwrap().engine.window(&window).is_none(),
++                "{name}"
++            );
++            let dropped = shared.lock().unwrap().observations_dropped;
++            worker.observe(text(&["what the private window shows"], None));
++            assert_eq!(
++                shared.lock().unwrap().observations_dropped,
++                dropped + 1,
++                "{name}: text of the window is dropped"
++            );
++            drop(worker);
++            drop(writer);
++            let _ = std::fs::remove_dir_all(state_dir);
++        }
++    }
++
+     #[test]
+     fn admitted_text_with_a_secret_keeps_its_lines_without_values() {
+         let state_dir =
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(picture): bound GIF memory and keep SVG files to
+ themselves
+
+A small GIF with a huge canvas or many frames used all memory. Cap the
+canvas at 8192 pixels and the decoded frames at 256 MiB. An SVG can no
+longer read other files.
+
+Fixes audit finding crownos-preview F1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/picture/decode.rs | 117 +++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 99 insertions(+), 18 deletions(-)
+
+diff --git a/src/picture/decode.rs b/src/picture/decode.rs
+index 940a353..8ca7527 100644
+--- a/src/picture/decode.rs
++++ b/src/picture/decode.rs
+@@ -5,7 +5,7 @@ use std::time::Duration;
+ 
+ use anyhow::{Context, Result};
+ use image::codecs::gif::GifDecoder;
+-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
++use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+ use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
+ use resvg::{tiny_skia, usvg};
+ 
+@@ -15,6 +15,12 @@ use crate::util::fonts::system_fonts;
+ use crate::util::pixels::{packed_rows, unpremultiply_rgba};
+ 
+ const MAX_ANIMATION_FRAMES: usize = 600;
++/// The largest GIF canvas. Each frame is a full canvas of RGBA, so a small file with a
++/// large canvas could otherwise ask for gigabytes.
++const MAX_ANIMATION_EDGE: u32 = 8192;
++/// The most RGBA bytes all the frames of an animation keep. The animation stops at the
++/// last frame that fits; the first frame is always kept.
++const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+ const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
+ const VECTOR_RENDER_EDGE: f32 = 2048.0;
+ 
+@@ -40,30 +46,46 @@ fn raster(path: &Path) -> Result<Picture> {
+ }
+ 
+ fn animation(path: &Path) -> Result<Picture> {
+-    let decoder = GifDecoder::new(BufReader::new(File::open(path)?))?;
+-    let frames = decoder
+-        .into_frames()
+-        .take(MAX_ANIMATION_FRAMES)
+-        .map(|frame| {
+-            let frame = frame?;
+-            let delay = Duration::from(frame.delay()).max(MIN_FRAME_DELAY);
+-            let buffer = frame.into_buffer();
+-            Ok(Frame {
+-                width: buffer.width(),
+-                height: buffer.height(),
+-                rgba: buffer.into_raw(),
+-                delay,
+-            })
+-        })
+-        .collect::<Result<Vec<_>>>()?;
++    let mut decoder = GifDecoder::new(BufReader::new(File::open(path)?))?;
++    let mut limits = Limits::default();
++    limits.max_image_width = Some(MAX_ANIMATION_EDGE);
++    limits.max_image_height = Some(MAX_ANIMATION_EDGE);
++    decoder.set_limits(limits)?;
++    let mut kept_bytes = 0;
++    let mut frames = Vec::new();
++    for frame in decoder.into_frames().take(MAX_ANIMATION_FRAMES) {
++        let frame = frame?;
++        let delay = Duration::from(frame.delay()).max(MIN_FRAME_DELAY);
++        let buffer = frame.into_buffer();
++        kept_bytes += buffer.as_raw().len();
++        if kept_bytes > MAX_ANIMATION_BYTES && !frames.is_empty() {
++            break;
++        }
++        frames.push(Frame {
++            width: buffer.width(),
++            height: buffer.height(),
++            rgba: buffer.into_raw(),
++            delay,
++        });
++    }
+     anyhow::ensure!(!frames.is_empty(), "the GIF has no frames");
+     Ok(Picture { frames })
+ }
+ 
++/// SVG images may embed pictures as `data:` URLs only. A file reference could read any
++/// file of the user, a device such as `/dev/zero`, or a FIFO that never ends.
++fn embedded_images_only() -> usvg::ImageHrefResolver<'static> {
++    usvg::ImageHrefResolver {
++        resolve_string: Box::new(|_, _| None),
++        ..usvg::ImageHrefResolver::default()
++    }
++}
++
+ fn vector(path: &Path) -> Result<Picture> {
+     let options = usvg::Options {
+-        resources_dir: path.parent().map(Path::to_path_buf),
++        resources_dir: None,
+         fontdb: system_fonts(),
++        image_href_resolver: embedded_images_only(),
+         ..usvg::Options::default()
+     };
+     let tree = usvg::Tree::from_data(&std::fs::read(path)?, &options)?;
+@@ -94,3 +116,62 @@ fn heif(path: &Path) -> Result<Picture> {
+     let rgba = packed_rows(plane.data, plane.stride, row_bytes, plane.height as usize);
+     Ok(Picture::still(plane.width, plane.height, rgba))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn scratch(name: &str) -> std::io::Result<std::path::PathBuf> {
++        let dir = std::env::temp_dir().join(format!("crownpreview-{name}-{}", std::process::id()));
++        std::fs::create_dir_all(&dir)?;
++        Ok(dir)
++    }
++
++    /// A GIF with a `width` x `height` canvas and `frames` frames of one pixel.
++    fn tiny_frames_gif(width: u16, height: u16, frames: usize) -> Vec<u8> {
++        let mut gif = b"GIF89a".to_vec();
++        gif.extend(width.to_le_bytes());
++        gif.extend(height.to_le_bytes());
++        gif.extend([0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]);
++        for _ in 0..frames {
++            gif.extend([0x21, 0xf9, 4, 0, 2, 0, 0, 0]);
++            gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
++            gif.extend([2, 2, 0x44, 0x01, 0]);
++        }
++        gif.push(0x3b);
++        gif
++    }
++
++    #[test]
++    fn a_huge_gif_canvas_is_refused() -> Result<()> {
++        let dir = scratch("huge-canvas")?;
++        let path = dir.join("huge.gif");
++        std::fs::write(&path, tiny_frames_gif(u16::MAX, u16::MAX, 1))?;
++        assert!(animation(&path).is_err());
++        Ok(std::fs::remove_dir_all(dir)?)
++    }
++
++    #[test]
++    fn gif_frames_stop_at_the_memory_budget() -> Result<()> {
++        let dir = scratch("budget")?;
++        let path = dir.join("many.gif");
++        std::fs::write(&path, tiny_frames_gif(4096, 4096, 100))?;
++        let picture = animation(&path)?;
++        let frame_bytes = 4096 * 4096 * 4;
++        assert_eq!(picture.frames.len(), MAX_ANIMATION_BYTES / frame_bytes);
++        Ok(std::fs::remove_dir_all(dir)?)
++    }
++
++    #[test]
++    fn an_svg_does_not_read_other_files() -> Result<()> {
++        let dir = scratch("svg-href")?;
++        let path = dir.join("picture.svg");
++        std::fs::write(
++            &path,
++            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="/dev/zero" width="10" height="10"/></svg>"#,
++        )?;
++        let picture = vector(&path)?;
++        assert_eq!(picture.frames.len(), 1);
++        Ok(std::fs::remove_dir_all(dir)?)
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(packaging): open only DHCP and DNS on the host to Android
+ apps
+
+The waydroid0 zone had target ACCEPT, so any Android app could reach
+every port of the host. The zone now opens only dhcp and dns. A policy
+forwards Android traffic to the network.
+
+Fixes audit finding crownos-android 1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ packaging/README.md                             | 17 ++++++++++++-----
+ packaging/check.sh                              |  5 +++--
+ .../firewalld/policies/crownos-android-out.xml  |  7 +++++++
+ .../usr/lib/firewalld/zones/crownos-android.xml |  6 ++++--
+ 4 files changed, 26 insertions(+), 9 deletions(-)
+ create mode 100644 packaging/rootfs/usr/lib/firewalld/policies/crownos-android-out.xml
+
+diff --git a/packaging/README.md b/packaging/README.md
+index bf06d16..8248c3a 100644
+--- a/packaging/README.md
++++ b/packaging/README.md
+@@ -18,7 +18,8 @@ everything here without root.
+ | `usr/lib/tmpfiles.d/crownos-android.conf` | `/var/lib/crownos/android` |
+ | `usr/share/waydroid-extra/channels.cfg` | Waydroid's default channels point at an unresolvable host, so the unauthenticated D-Bus `Init` path can never install an image; setup passes its pinned channel with `-c`/`-v` |
+ | `usr/lib/NetworkManager/conf.d/50-crownos-android.conf` | NetworkManager leaves `waydroid0` alone |
+-| `usr/lib/firewalld/zones/crownos-android.xml` | firewalld trusts `waydroid0` |
++| `usr/lib/firewalld/zones/crownos-android.xml` | firewalld lets `waydroid0` reach only DHCP and DNS on the host |
++| `usr/lib/firewalld/policies/crownos-android-out.xml` | firewalld forwards traffic from `waydroid0` to the network |
+ 
+ ## Android networking and host firewalls
+ 
+@@ -30,14 +31,20 @@ network. An accept in one nftables table does not stop another table's base
+ chain on the same hook from dropping the packet, so any other firewall with a
+ dropping forward or input chain cuts Android off (Waydroid issue #2458):
+ 
+-- **firewalld:** the `crownos-android` zone above binds `waydroid0` with target
+-  ACCEPT, the same as `trusted`. Nothing to do.
++- **firewalld:** the `crownos-android` zone above binds `waydroid0` and opens
++  only the `dhcp` and `dns` services of the host. The `crownos-android-out`
++  policy forwards Android's traffic to the network. Nothing to do. Do not put
++  `waydroid0` in the `trusted` zone: Android apps are the least trusted code
++  on the machine, and that zone opens every port of the host to them.
+ - **Docker** sets the `ip filter FORWARD` policy to DROP. Accept the bridge in
+   the chain Docker reserves for this:
+   `iptables -I DOCKER-USER -i waydroid0 -j ACCEPT` and
+   `iptables -I DOCKER-USER -o waydroid0 -j ACCEPT`, or set
+   `"ip-forward-no-drop": true` in `/etc/docker/daemon.json` (Docker 28 and later).
+-- **ufw** drops forwarded traffic by default and filters input: `ufw allow in on
+-  waydroid0`, `ufw route allow in on waydroid0` and `ufw route allow out on waydroid0`.
++- **ufw** drops forwarded traffic by default and filters input:
++  `ufw allow in on waydroid0 to any port 67 proto udp`,
++  `ufw allow in on waydroid0 to any port 53`, `ufw route allow in on waydroid0`
++  and `ufw route allow out on waydroid0`. Do not allow all input on
++  `waydroid0`: that opens every port of the host to Android apps.
+ 
+ `crownos-android-setup` reports which of these it finds while probing.
+diff --git a/packaging/check.sh b/packaging/check.sh
+index d5298b6..d850dec 100755
+--- a/packaging/check.sh
++++ b/packaging/check.sh
+@@ -3,7 +3,7 @@
+ #   - systemd-analyze verify on every unit, the drop-in included, against a
+ #     staged root whose CrownOS executables are stubs;
+ #   - the polkit rule, run in node against the requests it must and must not grant;
+-#   - the polkit action and the firewalld zone with xmllint;
++#   - the polkit action and the firewalld zone and policy with xmllint;
+ #   - channels.cfg read the way Waydroid reads it.
+ 
+ set -euo pipefail
+@@ -62,7 +62,8 @@ EOF
+ 
+ check_xml() {
+     xmllint --noout "$rootfs/usr/share/polkit-1/actions/org.crownos.android.policy" \
+-        "$rootfs/usr/lib/firewalld/zones/crownos-android.xml"
++        "$rootfs/usr/lib/firewalld/zones/crownos-android.xml" \
++        "$rootfs/usr/lib/firewalld/policies/crownos-android-out.xml"
+ }
+ 
+ check_channels() {
+diff --git a/packaging/rootfs/usr/lib/firewalld/policies/crownos-android-out.xml b/packaging/rootfs/usr/lib/firewalld/policies/crownos-android-out.xml
+new file mode 100644
+index 0000000..c9bf6b2
+--- /dev/null
++++ b/packaging/rootfs/usr/lib/firewalld/policies/crownos-android-out.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<policy target="ACCEPT">
++  <short>Android apps out</short>
++  <description>Lets the traffic of CrownOS Android apps through the host to the network. The host itself is not in ANY, so the crownos-android zone still decides what Android can open on the host.</description>
++  <ingress-zone name="crownos-android"/>
++  <egress-zone name="ANY"/>
++</policy>
+diff --git a/packaging/rootfs/usr/lib/firewalld/zones/crownos-android.xml b/packaging/rootfs/usr/lib/firewalld/zones/crownos-android.xml
+index 39c2135..99db80b 100644
+--- a/packaging/rootfs/usr/lib/firewalld/zones/crownos-android.xml
++++ b/packaging/rootfs/usr/lib/firewalld/zones/crownos-android.xml
+@@ -1,6 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<zone target="ACCEPT">
++<zone target="default">
+   <short>Android apps</short>
+-  <description>The Waydroid bridge of CrownOS Android apps, trusted like the trusted zone: Android gets DHCP and DNS from Waydroid's dnsmasq on it and reaches the network through it.</description>
++  <description>The Waydroid bridge of CrownOS Android apps. Android gets only DHCP and DNS from Waydroid's dnsmasq on the host. Other services of the host are closed to Android apps. The crownos-android-out policy lets their traffic out to the network.</description>
+   <interface name="waydroid0"/>
++  <service name="dhcp"/>
++  <service name="dns"/>
+ </zone>
+-- 
+2.54.0 (Apple Git-157)
+

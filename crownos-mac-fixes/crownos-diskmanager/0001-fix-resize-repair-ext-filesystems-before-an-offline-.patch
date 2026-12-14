@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(resize): repair ext filesystems before an offline resize
+
+resize2fs refuses an unmounted ext filesystem that was mounted after
+its last full check, and a read-only check does not count. Run Repair
+(e2fsck -f -p) for ext2/3/4 instead. Check before a grow too, so a
+failure stops the job before the partition changes.
+
+Fixes audit finding crownos-diskmanager 1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/disks/src/operations/resize.rs | 54 +++++++++++++++++++++++++--
+ 1 file changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/crates/disks/src/operations/resize.rs b/crates/disks/src/operations/resize.rs
+index a6795fe..360910e 100644
+--- a/crates/disks/src/operations/resize.rs
++++ b/crates/disks/src/operations/resize.rs
+@@ -14,7 +14,7 @@ use crate::error::StorageError;
+ use crate::guard::Refusal;
+ use crate::journal::{Journal, JournalEntry, JournalOperation};
+ use crate::limits::resize::{Direction, ResizeLayers, ResizeMode, layers, plan};
+-use crate::model::{BlockId, ByteSize};
++use crate::model::{BlockId, ByteSize, FilesystemKind};
+ use crate::operations::OperationContext;
+ 
+ const MAXIMUM: u64 = 0;
+@@ -29,14 +29,32 @@ enum Step {
+ }
+ 
+ /// Shrinking goes from the inside out and growing from the outside in, so an interruption
+-/// always leaves every layer no larger than its container.
++/// always leaves every layer no larger than its container. Both check the filesystem first,
++/// so a filesystem that cannot be resized stops the job before any layer changes.
+ const SHRINK_STEPS: [Step; 4] = [
+     Step::Check,
+     Step::Filesystem,
+     Step::Encryption,
+     Step::Partition,
+ ];
+-const GROW_STEPS: [Step; 3] = [Step::Partition, Step::Encryption, Step::Filesystem];
++const GROW_STEPS: [Step; 4] = [
++    Step::Check,
++    Step::Partition,
++    Step::Encryption,
++    Step::Filesystem,
++];
++
++/// How to check a filesystem before an offline resize. `resize2fs` refuses an unmounted ext
++/// filesystem that was mounted after its last full check, and a read-only check does not count
++/// as one. A repair (`e2fsck -f -p`) does, and it fixes only what is safe to fix without asking.
++fn offline_inspection(filesystem: Option<&FilesystemKind>) -> Inspection {
++    match filesystem {
++        Some(FilesystemKind::Ext2 | FilesystemKind::Ext3 | FilesystemKind::Ext4) => {
++            Inspection::Repair
++        }
++        _ => Inspection::Check,
++    }
++}
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum MountChange {
+@@ -204,11 +222,12 @@ impl<'a> ResizeJob<'a> {
+         let objects = [filesystem_path, partition_path];
+         match step {
+             Step::Check if self.mode == ResizeMode::Offline => {
++                let filesystem = target.volume().map(|volume| &volume.filesystem);
+                 match is_consistent(
+                     self.session,
+                     self.context,
+                     filesystem_path,
+-                    Inspection::Check,
++                    offline_inspection(filesystem),
+                 )
+                 .await?
+                 {
+@@ -281,3 +300,30 @@ impl<'a> ResizeJob<'a> {
+         drop(restored);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_offline_ext_resize_repairs_first_so_resize2fs_accepts_it() {
++        for ext in [
++            FilesystemKind::Ext2,
++            FilesystemKind::Ext3,
++            FilesystemKind::Ext4,
++        ] {
++            assert_eq!(offline_inspection(Some(&ext)), Inspection::Repair);
++        }
++        assert_eq!(
++            offline_inspection(Some(&FilesystemKind::Ntfs)),
++            Inspection::Check
++        );
++        assert_eq!(offline_inspection(None), Inspection::Check);
++    }
++
++    #[test]
++    fn a_grow_checks_the_filesystem_before_it_changes_the_partition() {
++        assert_eq!(GROW_STEPS.first(), Some(&Step::Check));
++        assert_eq!(SHRINK_STEPS.first(), Some(&Step::Check));
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

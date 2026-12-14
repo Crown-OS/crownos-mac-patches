@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(trash): use only the user's own trash on shared mounts
+
+A trash folder that another user planted on a shared mount was listed
+and emptied as the user's own, and a planted .trashinfo could restore
+a file anywhere in the home folder. Now a top-level trash and its files
+and info folders must be real folders that the user owns and others
+cannot write, and a restore path cannot leave its mount.
+
+Fixes audit findings crownos-files 1 and 2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/core/src/jobs/trash.rs  | 53 +++++++++++++++++++++++++++++++---
+ crates/core/src/model/trash.rs | 32 +++++++++++++++++++-
+ 2 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/crates/core/src/jobs/trash.rs b/crates/core/src/jobs/trash.rs
+index fe702e6..9e99693 100644
+--- a/crates/core/src/jobs/trash.rs
++++ b/crates/core/src/jobs/trash.rs
+@@ -115,6 +115,7 @@ pub(crate) fn run_empty_trash(ctx: &mut JobContext) -> Result<(), JobError> {
+     let entries: Vec<PathBuf> = cans
+         .iter()
+         .flat_map(|can| [TRASH_FILES_DIR, TRASH_INFO_DIR].map(|dir| can.root.join(dir)))
++        .filter(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()))
+         .filter_map(|dir| fs::read_dir(dir).ok())
+         .flatten()
+         .flatten()
+@@ -230,9 +231,26 @@ pub(crate) fn topdir_trash(topdir: &Path) -> Option<PathBuf> {
+         .then(|| shared.join(&uid))
+         .into_iter()
+         .chain([topdir.join(format!("{SHARED_TRASH_DIR}-{uid}"))])
+-        .find(|root| {
+-            prepare(root).is_ok() && fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir())
+-        })
++        .find(|root| prepare(root).is_ok() && is_own_can(root))
++}
++
++/// A can at the top of a mount is the user's own only when the can and its
++/// `files/` and `info/` are real directories that the user owns and nobody
++/// else can write. Another user can make a `.Trash-$uid` in a shared, sticky
++/// mount such as `/dev/shm`, with `files/` as a link to the user's documents.
++fn is_own_can(root: &Path) -> bool {
++    let uid = getuid().as_raw();
++    let own_directory = |path: &Path| {
++        fs::symlink_metadata(path)
++            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
++    };
++    [
++        root.to_path_buf(),
++        root.join(TRASH_FILES_DIR),
++        root.join(TRASH_INFO_DIR),
++    ]
++    .iter()
++    .all(|path| own_directory(path))
+ }
+ 
+ fn prepare(root: &Path) -> io::Result<()> {
+@@ -263,7 +281,10 @@ fn trash_cans() -> Vec<TrashCan> {
+         });
+     home.into_iter()
+         .chain(topdirs)
+-        .filter(|can| can.root.join(TRASH_INFO_DIR).is_dir())
++        .filter(|can| match can.topdir {
++            Some(_) => is_own_can(&can.root),
++            None => can.root.join(TRASH_INFO_DIR).is_dir(),
++        })
+         .collect()
+ }
+ 
+@@ -365,6 +386,30 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_can_with_a_linked_files_folder_is_not_the_users() {
++        let temp = tempfile::tempdir().unwrap();
++        let documents = temp.path().join("documents");
++        fs::create_dir(&documents).unwrap();
++        let can = temp.path().join("can");
++        fs::create_dir_all(can.join(TRASH_INFO_DIR)).unwrap();
++        std::os::unix::fs::symlink(&documents, can.join(TRASH_FILES_DIR)).unwrap();
++        assert!(!is_own_can(&can));
++        fs::remove_file(can.join(TRASH_FILES_DIR)).unwrap();
++        fs::create_dir(can.join(TRASH_FILES_DIR)).unwrap();
++        assert!(is_own_can(&can));
++    }
++
++    #[test]
++    fn a_can_that_others_can_write_is_not_the_users() {
++        let temp = tempfile::tempdir().unwrap();
++        prepare(temp.path()).unwrap();
++        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
++        assert!(!is_own_can(temp.path()));
++        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
++        assert!(is_own_can(temp.path()));
++    }
++
+     #[test]
+     fn directory_sizes_are_read_by_decoded_name() {
+         let temp = tempfile::tempdir().unwrap();
+diff --git a/crates/core/src/model/trash.rs b/crates/core/src/model/trash.rs
+index ab85af1..ef6c998 100644
+--- a/crates/core/src/model/trash.rs
++++ b/crates/core/src/model/trash.rs
+@@ -1,7 +1,7 @@
+ use std::{
+     ffi::OsString,
+     os::unix::ffi::{OsStrExt, OsStringExt},
+-    path::{Path, PathBuf},
++    path::{Component, Path, PathBuf},
+     sync::Arc,
+ };
+ 
+@@ -59,8 +59,16 @@ impl TrashInfo {
+             }
+         }
+         let original = original?;
++        if original
++            .components()
++            .any(|component| component == Component::ParentDir)
++        {
++            return None;
++        }
++        // An item in the trash of a mount goes back into that mount only.
+         let original = match topdir {
+             Some(topdir) if original.is_relative() => topdir.join(original),
++            Some(topdir) if !original.starts_with(topdir) => return None,
+             _ if original.is_relative() => return None,
+             _ => original,
+         };
+@@ -128,6 +136,28 @@ mod tests {
+         assert_eq!(TrashInfo::parse(text.as_bytes(), None), None);
+     }
+ 
++    #[test]
++    fn a_topdir_item_cannot_go_back_outside_its_mount() {
++        let topdir = Path::new("/mnt/stick");
++        let parse = |path: &str| {
++            TrashInfo::parse(
++                format!("[Trash Info]\nPath={path}\n").as_bytes(),
++                Some(topdir),
++            )
++        };
++        assert!(parse("/home/alice/.ssh/authorized_keys").is_none());
++        assert!(parse("../../home/alice/.bashrc").is_none());
++        assert!(parse("photos/../../etc").is_none());
++        assert_eq!(
++            parse("/mnt/stick/photos/a.jpg").map(|info| info.original),
++            Some(PathBuf::from("/mnt/stick/photos/a.jpg"))
++        );
++        assert_eq!(
++            parse("photos/a.jpg").map(|info| info.original),
++            Some(PathBuf::from("/mnt/stick/photos/a.jpg"))
++        );
++    }
++
+     #[test]
+     fn rejects_files_without_the_header_or_path() {
+         assert_eq!(TrashInfo::parse(b"Path=/a\n", None), None);
+-- 
+2.54.0 (Apple Git-157)
+

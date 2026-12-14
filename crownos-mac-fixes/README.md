@@ -12,6 +12,49 @@ commits the CrownOS workspace's `main` points to:
 | `ffsp-protocol/` | Ask before trusting a new device, and write nothing before Accept | [Crown-OS/ffsp-protocol#2](https://github.com/Crown-OS/ffsp-protocol/pull/2) |
 | `fileshare-linux/` | Ask before linking a new phone or taking a file; tighten Bluetooth pairing (also adds the `usbnet` iPhone USB tether medium). 0002–0003: announce on mDNS (`_crowncrate._tcp`, with a `pair=1` record) so CrownLink lists the computer under "On this network" | [Crown-OS/fileshare-linux#2](https://github.com/Crown-OS/fileshare-linux/pull/2); mDNS: none yet |
 
+### Security audit fixes (High findings)
+
+One patch per component, against the workspace pin of that component. None of these is upstream
+yet. Each fixes the High findings of the CrownOS security audit named in its commit message.
+
+| Folder | Fixes |
+|---|---|
+| `crownbar/` | Screen-share state is trusted only from the CrownOS portal (audit 1, 2) |
+| `crowndock/` | Pins and runs only installed application entries (H1) |
+| `crownlink-linux/` | A peer's cursor needs a shared edge; a peer's dial request asks first (F1, F5) |
+| `crownos-android/` | `waydroid0` reaches only DHCP and DNS on the host (1) |
+| `crownos-appstore/` | Downloaded index is validated; HTTPS only, no redirects (part of 2) |
+| `crownos-config/` | A bad key drops only that key; trust list fails closed; save keeps damaged files (H1, H2) |
+| `crownos-diskmanager/` | Offline ext resize repairs first; grow checks first (1) |
+| `crownos-files/` | Only the user's own trash on shared mounts; restores stay on their mount (1, 2) |
+| `crownos-home/` | Dropped files are never written through a link (1) |
+| `crownos-inference/` | Metadata nesting and block count capped; server survives accept errors (1, 2, 3) |
+| `crownos-plugins/` | Static contributions wait for consent; grants follow the capability scope (1, 2, 3) |
+| `crownos-preview/` | GIF memory capped; SVG cannot read other files (F1) |
+| `crownos-settings/` | Saved Wi-Fi keeps its security; saves write only changed keys (1, 2) |
+| `crownos-theme-engine/` | No newlines in GTK or Qt settings files (A1) |
+| `crownos-visual-context-engine/` | A window that turns private is forgotten (1) |
+| `crownos-waydroid-hwc/` | Window titles and clipboard transfers bounded (1, 2) |
+| `crownotify/` | Notification bus name kept; `desktop-entry` must be a file name (F1, F2) |
+| `crownpaper/` | Oversized images, crafted video and FIFOs no longer crash or freeze it (1, 2, 3) |
+| `crownui/` | Agents cannot press keys into password fields (2) |
+| `migration-assistant/` | Staging partition works (`partx`); payload links refused (F1, part of F3) |
+| `suja/` | Commands, secret reads and local fetches need a yes (1, 2) |
+| `xdg-desktop-portal-crownos/` | Portal bus names kept; the bar interface answers only crownbar (1, 2) |
+
+`crownos-settings` and `crownos-plugins` build against the patched `crownos-config`, which
+`apply.sh` patches in the same workspace. Every patch was checked on 2026-12-14:
+
+- `apply.sh` applies all of them, with the three patches above, to clean checkouts at the
+  workspace pins, and each result is the tree that was tested.
+- Each Rust component: `cargo clippy --all-targets` and `cargo test` in an aarch64 Linux
+  container, built against the patched siblings. Failures that are also on the pins
+  (migration-assistant `oobe_mirror` and widget snapshots, a timing test in crownos-files)
+  are not from these patches.
+- Not run: `crownos-waydroid-hwc` (only its new helper was compiled and tested; the HWC needs
+  the Android NDK), the `crownos-android` firewalld files (XML lint only), and the
+  diskmanager change against a real UDisks.
+
 The FFSP and fileshare commits carry `Signed-off-by` lines. The fileshare-linux patch needs the
 ffsp-protocol one (`LinkPolicy`, `ConfirmLink`, `max_receive_bytes`); the compositor patch applies
 to its independent workspace component.

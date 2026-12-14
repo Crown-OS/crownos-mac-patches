@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: bound model metadata and keep the server up
+
+Nested metadata arrays crashed the daemon, a huge block_count aborted
+it, and an accept error stopped the server. Cap array nesting at 2 and
+block_count at 512. Keep serving after an accept error, allow at most
+128 connections, and drop a client that does not send its headers in
+30 s.
+
+Fixes audit findings crownos-inference 1, 2 and 3.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/inference-api/src/server.rs          | 85 ++++++++++++++++++---
+ crates/inference-gguf/src/error.rs          |  2 +
+ crates/inference-gguf/src/layout.rs         | 14 ++++
+ crates/inference-gguf/src/lib.rs            |  3 +
+ crates/inference-gguf/src/metadata.rs       | 70 +++++++++++++++--
+ crates/inference-predictor/src/lookahead.rs |  4 +-
+ 6 files changed, 161 insertions(+), 17 deletions(-)
+
+diff --git a/crates/inference-api/src/server.rs b/crates/inference-api/src/server.rs
+index 0d20ca8..9316a3c 100644
+--- a/crates/inference-api/src/server.rs
++++ b/crates/inference-api/src/server.rs
+@@ -1,25 +1,37 @@
+ use std::convert::Infallible;
++use std::future::Future;
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use http::header::AUTHORIZATION;
+ use hyper::service::service_fn;
+-use hyper_util::rt::TokioIo;
++use hyper_util::rt::{TokioIo, TokioTimer};
+ use tokio::io::{AsyncRead, AsyncWrite};
+ use tokio::net::{TcpListener, UnixListener};
++use tokio::sync::Semaphore;
+ 
+ use crate::manager::ModelManager;
+ use crate::routes::{error_response, handle};
+ use crate::{ApiError, ModelBackend};
+ 
++/// The most connections open at the same time. More wait in the listen queue, so idle
++/// clients cannot use up the file descriptors of the daemon.
++const MAX_CONNECTIONS: usize = 128;
++/// How long a client may take to send the headers of a request.
++const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
++/// How long to wait after an accept error, such as no free file descriptor.
++const ACCEPT_RETRY: Duration = Duration::from_millis(100);
++
+ /// Serves the API on a unix socket. Only the user can open the socket, so no key is needed.
+ pub async fn serve_unix<B: ModelBackend>(
+     listener: UnixListener,
+     manager: Arc<ModelManager<B>>,
+ ) -> std::io::Result<()> {
+-    loop {
+-        let (stream, _) = listener.accept().await?;
+-        tokio::spawn(serve_connection(stream, Arc::clone(&manager), None));
+-    }
++    serve_accepted(
++        || async { listener.accept().await.map(|(stream, _)| stream) },
++        move |stream| serve_connection(stream, Arc::clone(&manager), None),
++    )
++    .await
+ }
+ 
+ /// Serves the API on TCP. Every request must carry `Authorization: Bearer <api_key>`.
+@@ -28,13 +40,41 @@ pub async fn serve_tcp<B: ModelBackend>(
+     manager: Arc<ModelManager<B>>,
+     api_key: Arc<str>,
+ ) -> std::io::Result<()> {
++    serve_accepted(
++        || async { listener.accept().await.map(|(stream, _)| stream) },
++        move |stream| serve_connection(stream, Arc::clone(&manager), Some(Arc::clone(&api_key))),
++    )
++    .await
++}
++
++/// Accepts until the task is dropped. An accept error does not stop the server: the
++/// next accept may work when a connection closes.
++async fn serve_accepted<S, A, F, C, R>(accept: A, serve: C) -> std::io::Result<()>
++where
++    A: Fn() -> F,
++    F: Future<Output = std::io::Result<S>>,
++    C: Fn(S) -> R,
++    R: Future<Output = ()> + Send + 'static,
++{
++    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+     loop {
+-        let (stream, _) = listener.accept().await?;
+-        tokio::spawn(serve_connection(
+-            stream,
+-            Arc::clone(&manager),
+-            Some(Arc::clone(&api_key)),
+-        ));
++        let permit = Arc::clone(&connections)
++            .acquire_owned()
++            .await
++            .map_err(std::io::Error::other)?;
++        match accept().await {
++            Ok(stream) => {
++                let connection = serve(stream);
++                tokio::spawn(async move {
++                    connection.await;
++                    drop(permit);
++                });
++            }
++            Err(error) => {
++                tracing::warn!(%error, "cannot accept an API connection");
++                tokio::time::sleep(ACCEPT_RETRY).await;
++            }
++        }
+     }
+ }
+ 
+@@ -61,6 +101,8 @@ where
+         }
+     });
+     if let Err(error) = hyper::server::conn::http1::Builder::new()
++        .timer(TokioTimer::new())
++        .header_read_timeout(HEADER_READ_TIMEOUT)
+         .serve_connection(TokioIo::new(stream), service)
+         .await
+     {
+@@ -82,6 +124,27 @@ fn same_secret(presented: &str, expected: &str) -> bool {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn an_accept_error_does_not_stop_the_server() {
++        let attempts = std::sync::atomic::AtomicUsize::new(0);
++        let accept = || {
++            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            async move {
++                match attempt {
++                    0 => Err(std::io::Error::from_raw_os_error(24)),
++                    _ => std::future::pending::<std::io::Result<()>>().await,
++                }
++            }
++        };
++        let served = tokio::time::timeout(
++            Duration::from_millis(500),
++            serve_accepted(accept, |_stream| async {}),
++        )
++        .await;
++        assert!(served.is_err(), "the server stopped: {served:?}");
++        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
++    }
++
+     #[test]
+     fn secrets_must_match_fully() {
+         assert!(same_secret("key-123", "key-123"));
+diff --git a/crates/inference-gguf/src/error.rs b/crates/inference-gguf/src/error.rs
+index 42a553f..448ea4d 100644
+--- a/crates/inference-gguf/src/error.rs
++++ b/crates/inference-gguf/src/error.rs
+@@ -24,6 +24,8 @@ pub enum GgufError {
+     },
+     #[error("a length in the header is too large ({0})")]
+     LengthTooLarge(u64),
++    #[error("metadata arrays are nested {0} deep")]
++    ArrayTooDeep(usize),
+     #[error("metadata key {0} is missing")]
+     MissingKey(String),
+     #[error("expert tensor {name} has {found} experts, the model says {expected}")]
+diff --git a/crates/inference-gguf/src/layout.rs b/crates/inference-gguf/src/layout.rs
+index ee3139f..9bb518b 100644
+--- a/crates/inference-gguf/src/layout.rs
++++ b/crates/inference-gguf/src/layout.rs
+@@ -95,6 +95,9 @@ impl ModelLayout {
+                 .ok_or_else(|| GgufError::MissingKey(format!("{architecture}.{key}")))
+         };
+         let block_count = required("block_count")?;
++        if block_count > crate::MAX_BLOCK_COUNT {
++            return Err(GgufError::LengthTooLarge(block_count));
++        }
+         let embedding_length = required("embedding_length")?;
+         let head_count = file
+             .architecture_u64("attention.head_count")
+@@ -322,6 +325,17 @@ mod tests {
+         ModelLayout::from_gguf(&GgufFile::read(Cursor::new(bytes))?)
+     }
+ 
++    #[test]
++    fn a_huge_block_count_is_refused_before_any_layer_is_made() -> Result<(), GgufError> {
++        let bytes = GgufBuilder::new("llama")
++            .unsigned("llama.block_count", 1 << 40)
++            .unsigned("llama.embedding_length", 64)
++            .build();
++        let layout = ModelLayout::from_gguf(&GgufFile::read(Cursor::new(bytes))?);
++        assert!(matches!(layout, Err(GgufError::LengthTooLarge(_))));
++        Ok(())
++    }
++
+     #[test]
+     fn experts_are_split_from_dense_weights() -> Result<(), GgufError> {
+         let layout = tiny_moe()?;
+diff --git a/crates/inference-gguf/src/lib.rs b/crates/inference-gguf/src/lib.rs
+index b713c6d..525be11 100644
+--- a/crates/inference-gguf/src/lib.rs
++++ b/crates/inference-gguf/src/lib.rs
+@@ -23,3 +23,6 @@ pub use tensor::TensorInfo;
+ 
+ /// The alignment of the data section when `general.alignment` is not set.
+ pub const DEFAULT_ALIGNMENT: u64 = 32;
++/// The most layers a model may have; llama.cpp has the same limit. The count comes from
++/// the file, and each layer costs memory before the tensors are checked.
++pub const MAX_BLOCK_COUNT: u64 = 512;
+diff --git a/crates/inference-gguf/src/metadata.rs b/crates/inference-gguf/src/metadata.rs
+index 1baf054..0bc29de 100644
+--- a/crates/inference-gguf/src/metadata.rs
++++ b/crates/inference-gguf/src/metadata.rs
+@@ -7,6 +7,9 @@ use crate::reader::HeaderReader;
+ 
+ /// Arrays longer than this, such as the tokenizer vocabulary, are skipped, not kept.
+ const MAX_KEPT_ARRAY: u64 = 65_536;
++/// How deep arrays may hold arrays. GGUF writers do not nest deeper than this, and
++/// each level costs one stack frame, so a deeper file could overflow the stack.
++const MAX_ARRAY_DEPTH: usize = 2;
+ 
+ #[derive(Debug, Clone, PartialEq, Serialize)]
+ pub enum MetadataValue {
+@@ -45,6 +48,14 @@ impl MetadataValue {
+     pub(crate) fn read<R: Read + Seek>(
+         reader: &mut HeaderReader<R>,
+         value_type: u32,
++    ) -> Result<Self, GgufError> {
++        Self::read_nested(reader, value_type, 0)
++    }
++
++    fn read_nested<R: Read + Seek>(
++        reader: &mut HeaderReader<R>,
++        value_type: u32,
++        depth: usize,
+     ) -> Result<Self, GgufError> {
+         Ok(match value_type {
+             0 => Self::Unsigned(reader.u8()?.into()),
+@@ -56,7 +67,7 @@ impl MetadataValue {
+             6 => Self::Float(reader.f32()?.into()),
+             7 => Self::Bool(reader.u8()? != 0),
+             8 => Self::String(reader.string()?),
+-            9 => Self::read_array(reader)?,
++            9 => Self::read_array(reader, depth + 1)?,
+             10 => Self::Unsigned(reader.u64()?),
+             11 => Self::Signed(i64::from_le_bytes(reader.u64()?.to_le_bytes())),
+             12 => Self::Float(reader.f64()?),
+@@ -64,15 +75,21 @@ impl MetadataValue {
+         })
+     }
+ 
+-    fn read_array<R: Read + Seek>(reader: &mut HeaderReader<R>) -> Result<Self, GgufError> {
++    fn read_array<R: Read + Seek>(
++        reader: &mut HeaderReader<R>,
++        depth: usize,
++    ) -> Result<Self, GgufError> {
++        if depth > MAX_ARRAY_DEPTH {
++            return Err(GgufError::ArrayTooDeep(depth));
++        }
+         let item_type = reader.u32()?;
+         let length = reader.length()?;
+         if length > MAX_KEPT_ARRAY {
+-            skip_array(reader, item_type, length)?;
++            skip_array(reader, item_type, length, depth)?;
+             return Ok(Self::SkippedArray { length });
+         }
+         let items = (0..length)
+-            .map(|_| Self::read(reader, item_type))
++            .map(|_| Self::read_nested(reader, item_type, depth))
+             .collect::<Result<_, _>>()?;
+         Ok(Self::Array(items))
+     }
+@@ -82,10 +99,12 @@ fn skip_array<R: Read + Seek>(
+     reader: &mut HeaderReader<R>,
+     item_type: u32,
+     length: u64,
++    depth: usize,
+ ) -> Result<(), GgufError> {
+     match fixed_size(item_type) {
+         Some(size) => reader.skip(size * length),
+-        None => (0..length).try_for_each(|_| MetadataValue::read(reader, item_type).map(drop)),
++        None => (0..length)
++            .try_for_each(|_| MetadataValue::read_nested(reader, item_type, depth).map(drop)),
+     }
+ }
+ 
+@@ -98,3 +117,44 @@ const fn fixed_size(value_type: u32) -> Option<u64> {
+         _ => None,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::io::Cursor;
++
++    use super::*;
++
++    const ARRAY: u32 = 9;
++    const UNSIGNED_U8: u32 = 0;
++
++    fn nested_array(depth: usize) -> Vec<u8> {
++        let mut bytes = Vec::new();
++        for _ in 1..depth {
++            bytes.extend(ARRAY.to_le_bytes());
++            bytes.extend(1u64.to_le_bytes());
++        }
++        bytes.extend(UNSIGNED_U8.to_le_bytes());
++        bytes.extend(1u64.to_le_bytes());
++        bytes.push(7);
++        bytes
++    }
++
++    fn read_array(bytes: Vec<u8>) -> Result<MetadataValue, GgufError> {
++        MetadataValue::read(&mut HeaderReader::new(Cursor::new(bytes)), ARRAY)
++    }
++
++    #[test]
++    fn an_array_of_arrays_is_read() {
++        let value = read_array(nested_array(MAX_ARRAY_DEPTH));
++        assert!(matches!(value, Ok(MetadataValue::Array(_))), "{value:?}");
++    }
++
++    #[test]
++    fn deeply_nested_arrays_are_refused_without_recursing() {
++        let value = read_array(nested_array(100_000));
++        assert!(
++            matches!(value, Err(GgufError::ArrayTooDeep(_))),
++            "{value:?}"
++        );
++    }
++}
+diff --git a/crates/inference-predictor/src/lookahead.rs b/crates/inference-predictor/src/lookahead.rs
+index b015c87..d8e70aa 100644
+--- a/crates/inference-predictor/src/lookahead.rs
++++ b/crates/inference-predictor/src/lookahead.rs
+@@ -37,7 +37,9 @@ impl RouterLookahead {
+     pub fn load(path: &Path, lookahead: u32, width: Option<usize>) -> Result<Self, PredictorError> {
+         let model = GgufModel::open(path)?;
+         let value = |key: &str| model.first().and_then(|file| file.architecture_u64(key));
+-        let block_count = value("block_count").unwrap_or(0);
++        let block_count = value("block_count")
++            .unwrap_or(0)
++            .min(inference_gguf::MAX_BLOCK_COUNT);
+         let top_k = value("expert_used_count").unwrap_or(1);
+         let routers = (0..u32::try_from(block_count).unwrap_or(0))
+             .map(|layer| Router::load(&model, layer))
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(features): refuse a peer's cursor without a shared edge,
+ ask before it dials
+
+A paired device could send UnicursorEnter and then type and click on
+this computer. Now the cursor comes in only while the user shares a
+screen edge with that device, and its input stops when the edge is
+removed.
+
+A paired device could also make the hands-free phone dial any string,
+including carrier codes. Now only plain numbers are accepted, and the
+user must press Call on a prompt that shows the number.
+
+Fixes audit findings crownlink-linux F1 and F5.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/app.rs                     |  11 ++-
+ src/features/coordinator.rs    |  49 +++++++++++
+ src/features/dials.rs          | 143 +++++++++++++++++++++++++++++++++
+ src/features/mod.rs            |   1 +
+ src/peer/runtime.rs            |   3 +
+ src/peer/runtime/calls.rs      |  19 +++++
+ src/peer/runtime/event_loop.rs |   2 +
+ src/peer/runtime/setup.rs      |   2 +
+ tests/support/mod.rs           |   2 +
+ 9 files changed, 231 insertions(+), 1 deletion(-)
+ create mode 100644 src/features/dials.rs
+
+diff --git a/src/app.rs b/src/app.rs
+index d244caa..1b0634f 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -10,6 +10,7 @@ use crownlink_linux::discovery::{self, ble, mdns};
+ use crownlink_linux::ipc::server::IpcServer;
+ use std::sync::Arc;
+ 
++use crownlink_linux::features::dials::{self, DIAL_QUEUE_DEPTH};
+ use crownlink_linux::features::links::{self, LINK_QUEUE_DEPTH};
+ use crownlink_linux::features::{FeatureCoordinator, LinuxPlatform};
+ use crownlink_linux::peer::{runtime, PeerCommand, PeerServices};
+@@ -88,12 +89,14 @@ async fn supervise(config: DaemonConfig) -> Result<()> {
+     let (calls, phone_calls) = mpsc::channel(CALLS_QUEUE_DEPTH);
+     let (telephony, telephony_jobs) = mpsc::channel(TELEPHONY_QUEUE_DEPTH);
+     let (incoming_links, link_requests) = mpsc::channel(LINK_QUEUE_DEPTH);
++    let (incoming_dials, dial_requests) = mpsc::channel(DIAL_QUEUE_DEPTH);
+     let services = PeerServices {
+         daemon_events,
+         controls,
+         advertiser: discovery.advertiser,
+-        telephony,
++        telephony: telephony.clone(),
+         incoming_links,
++        incoming_dials,
+         media: Box::new(FeatureCoordinator::new(Arc::new(LinuxPlatform::new(
+             &config,
+         )))),
+@@ -173,6 +176,12 @@ async fn supervise(config: DaemonConfig) -> Result<()> {
+         Role::Optional,
+         links::serve(link_requests),
+     );
++    spawn(
++        &mut tasks,
++        "call prompts",
++        Role::Optional,
++        dials::serve(dial_requests, telephony),
++    );
+     forward(
+         &mut tasks,
+         "local state",
+diff --git a/src/features/coordinator.rs b/src/features/coordinator.rs
+index 2facbea..db6d351 100644
+--- a/src/features/coordinator.rs
++++ b/src/features/coordinator.rs
+@@ -53,6 +53,7 @@ const fn input_owner(feature: Feature) -> Option<InputOwner> {
+     match feature {
+         Feature::Mirror => Some(InputOwner::Mirror),
+         Feature::Monitor => Some(InputOwner::Monitor),
++        Feature::Unicursor => Some(InputOwner::RemoteCursor),
+         _ => None,
+     }
+ }
+@@ -319,6 +320,12 @@ impl MediaCoordinator for FeatureCoordinator {
+     fn on_remote_command(&mut self, peer: DeviceId, command: &RemoteCommand) {
+         match *command {
+             RemoteCommand::UnicursorEnter(enter) => {
++                // Only a device the user shares a screen edge with here may bring its cursor
++                // in. Without it, a paired device could type and click on this computer.
++                if self.pipeline(peer, Some(Feature::Unicursor), None).is_none() {
++                    tracing::warn!(%peer, "refusing a cursor from a device without a shared edge");
++                    return;
++                }
+                 if !self.input.contains(peer, InputOwner::RemoteCursor) {
+                     let injector = connect_injector(Arc::clone(&self.platform), None);
+                     self.input.add(peer, InputOwner::RemoteCursor, injector);
+@@ -386,3 +393,45 @@ impl MediaCoordinator for FeatureCoordinator {
+         self.outputs.try_recv().ok()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use llts_signaling::message::{Edge as WireEdge, EdgePosition, UnicursorEnter};
++
++    use super::*;
++
++    #[derive(Debug)]
++    struct NoDevices;
++
++    impl MediaPlatform for NoDevices {}
++
++    const PEER: DeviceId = DeviceId([7; 32]);
++
++    fn enter() -> RemoteCommand {
++        RemoteCommand::UnicursorEnter(UnicursorEnter {
++            edge: WireEdge::Right,
++            position: EdgePosition(u16::MAX / 2),
++        })
++    }
++
++    #[test]
++    fn a_cursor_from_a_device_without_a_shared_edge_is_refused() {
++        let mut coordinator = FeatureCoordinator::new(Arc::new(NoDevices));
++
++        coordinator.on_remote_command(PEER, &enter());
++
++        assert!(!coordinator.input.contains(PEER, InputOwner::RemoteCursor));
++    }
++
++    #[test]
++    fn a_cursor_comes_in_only_while_the_user_shares_an_edge_with_the_device() {
++        let mut coordinator = FeatureCoordinator::new(Arc::new(NoDevices));
++        assert!(coordinator.set_unicursor_edge(PEER, Edge::Left).is_ok());
++
++        coordinator.on_remote_command(PEER, &enter());
++        assert!(coordinator.input.contains(PEER, InputOwner::RemoteCursor));
++
++        coordinator.stop(PEER, Feature::Unicursor, None);
++        assert!(!coordinator.input.contains(PEER, InputOwner::RemoteCursor));
++    }
++}
+diff --git a/src/features/dials.rs b/src/features/dials.rs
+new file mode 100644
+index 0000000..053843b
+--- /dev/null
++++ b/src/features/dials.rs
+@@ -0,0 +1,143 @@
++//! Calls a device asks this computer's hands-free phone to make: only plain phone numbers,
++//! shown to the user, and dialled only when the user presses Call.
++
++use tokio::sync::mpsc;
++
++use crate::bluetooth::telephony::{TelephonyAction, TelephonyJob};
++use crate::desktop::{Prompt, PromptAction, PromptError, Prompts, DEFAULT_PROMPT_TIMEOUT};
++
++const CALL: PromptAction = PromptAction {
++    key: "call",
++    label: "Call",
++};
++const IGNORE: PromptAction = PromptAction {
++    key: "ignore",
++    label: "Ignore",
++};
++/// Calls waiting for the user; more than this are dropped, not queued.
++pub const DIAL_QUEUE_DEPTH: usize = 2;
++/// The longest number in the international plan (ITU-T E.164) has 15 digits.
++const MOST_DIGITS: usize = 15;
++const SEPARATORS: [char; 5] = [' ', '-', '.', '(', ')'];
++
++/// A device sent something that is not a plain phone number, such as a carrier code.
++#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
++#[error("{0:?} is not a plain phone number")]
++pub struct NotAPhoneNumber(pub String);
++
++/// A call a device asked the phone at `address` to make, already checked.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct IncomingDial {
++    pub device: String,
++    address: String,
++    number: String,
++}
++
++impl IncomingDial {
++    /// # Errors
++    ///
++    /// Fails for anything but digits with an optional leading `+`. Spaces, dashes, dots and
++    /// brackets are removed. `*`, `#`, `,` and `;` are refused, because they make carrier codes
++    /// (such as call forwarding) and pauses.
++    pub fn new(device: String, address: String, number: &str) -> Result<Self, NotAPhoneNumber> {
++        Ok(Self {
++            device,
++            address,
++            number: plain_number(number).ok_or_else(|| NotAPhoneNumber(number.to_owned()))?,
++        })
++    }
++
++    pub fn number(&self) -> &str {
++        &self.number
++    }
++}
++
++fn plain_number(number: &str) -> Option<String> {
++    let (plus, digits) = match number.trim().strip_prefix('+') {
++        Some(rest) => ("+", rest),
++        None => ("", number.trim()),
++    };
++    let digits: String = digits
++        .chars()
++        .filter(|character| !SEPARATORS.contains(character))
++        .collect();
++    let plain = !digits.is_empty()
++        && digits.len() <= MOST_DIGITS
++        && digits.chars().all(|character| character.is_ascii_digit());
++    plain.then(|| format!("{plus}{digits}"))
++}
++
++/// Asks about each call in turn until `dials` closes, and dials the ones the user allows.
++///
++/// # Errors
++///
++/// Fails when the session bus is unreachable, so no call can be asked about.
++pub async fn serve(
++    mut dials: mpsc::Receiver<IncomingDial>,
++    telephony: mpsc::Sender<TelephonyJob>,
++) -> Result<(), PromptError> {
++    let prompts = Prompts::connect().await?;
++    while let Some(dial) = dials.recv().await {
++        let summary = format!("{} wants your phone to make a call", dial.device);
++        let body = format!("Call {}?", dial.number);
++        let prompt = Prompt {
++            summary: &summary,
++            body: &body,
++            actions: &[CALL, IGNORE],
++            timeout: DEFAULT_PROMPT_TIMEOUT,
++        };
++        match prompts.ask(&prompt).await {
++            Ok(Some(key)) if key == CALL.key => {
++                let job = TelephonyJob {
++                    action: TelephonyAction::Dial {
++                        address: dial.address,
++                        number: dial.number,
++                    },
++                    reply: None,
++                };
++                if telephony.send(job).await.is_err() {
++                    tracing::warn!(
++                        device = dial.device,
++                        "the phone control stopped; not calling"
++                    );
++                }
++            }
++            Ok(_) => tracing::debug!(device = dial.device, "the user did not make a call"),
++            Err(error) => {
++                tracing::warn!(%error, device = dial.device, "cannot ask about a call; ignoring it");
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn dial(number: &str) -> Result<String, NotAPhoneNumber> {
++        IncomingDial::new("Pixel".to_owned(), "AA:BB".to_owned(), number)
++            .map(|dial| dial.number().to_owned())
++    }
++
++    #[test]
++    fn plain_numbers_are_kept_without_separators() {
++        assert_eq!(dial("+1 (555) 010-0123"), Ok("+15550100123".to_owned()));
++        assert_eq!(dial("0123.456"), Ok("0123456".to_owned()));
++    }
++
++    #[test]
++    fn carrier_codes_and_pauses_are_refused() {
++        for number in [
++            "**21*+15550100#",
++            "*#06#",
++            "+1555,1234",
++            "1;2",
++            "",
++            "+",
++            "1234567890123456",
++        ] {
++            assert!(dial(number).is_err(), "{number} must be refused");
++        }
++    }
++}
+diff --git a/src/features/mod.rs b/src/features/mod.rs
+index 1f96774..2ad006b 100644
+--- a/src/features/mod.rs
++++ b/src/features/mod.rs
+@@ -7,6 +7,7 @@ pub(crate) mod calls;
+ mod camera;
+ mod codec;
+ mod coordinator;
++pub mod dials;
+ mod error;
+ pub mod files;
+ mod input_route;
+diff --git a/src/peer/runtime.rs b/src/peer/runtime.rs
+index b6bb558..e7d7d46 100644
+--- a/src/peer/runtime.rs
++++ b/src/peer/runtime.rs
+@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, oneshot};
+ use crate::bluetooth::telephony::TelephonyJob;
+ use crate::config::DaemonConfig;
+ use crate::discovery::Advertiser;
++use crate::features::dials::IncomingDial;
+ use crate::features::links::IncomingLink;
+ use crate::ipc::server::DaemonEvent;
+ use crate::peer::identity::IdentityError;
+@@ -51,6 +52,8 @@ pub struct PeerServices {
+     pub telephony: mpsc::Sender<TelephonyJob>,
+     /// Links devices asked to open, for the user to approve.
+     pub incoming_links: mpsc::Sender<IncomingLink>,
++    /// Calls devices asked the hands-free phone to make, for the user to approve.
++    pub incoming_dials: mpsc::Sender<IncomingDial>,
+     pub media: Box<dyn MediaCoordinator>,
+ }
+ 
+diff --git a/src/peer/runtime/calls.rs b/src/peer/runtime/calls.rs
+index 94d10e5..1cacceb 100644
+--- a/src/peer/runtime/calls.rs
++++ b/src/peer/runtime/calls.rs
+@@ -12,6 +12,7 @@ use llts_signaling::state::CallState;
+ use super::event_loop::PeerLoop;
+ use crate::bluetooth::telephony::{PhoneCalls, TelephonyAction, TelephonyJob};
+ use crate::features::calls::remote_call_action;
++use crate::features::dials::IncomingDial;
+ use crate::ipc::proto::{CallInfo, CallStatus};
+ use crate::ipc::server::{DaemonEvent, Responder};
+ use crate::peer::convert::ipc_id;
+@@ -185,11 +186,29 @@ impl PeerLoop {
+             self.hands_free.gateway(),
+         );
+         match action {
++            Ok(TelephonyAction::Dial { address, number }) => self.ask_to_dial(peer, address, &number),
+             Ok(action) => self.telephony(action, None),
+             Err(reason) => tracing::info!(%peer, ?command, reason, "cannot act on the call"),
+         }
+     }
+ 
++    /// A device can't dial on its own: the user sees the number and presses Call first.
++    fn ask_to_dial(&self, peer: DeviceId, address: String, number: &str) {
++        let device = self
++            .node
++            .device(&peer)
++            .map(|device| device.name.to_owned())
++            .unwrap_or_default();
++        match IncomingDial::new(device, address, number) {
++            Ok(dial) => {
++                if let Err(error) = self.services.incoming_dials.try_send(dial) {
++                    tracing::warn!(%peer, %error, "dropping a call the user cannot be asked about");
++                }
++            }
++            Err(error) => tracing::info!(%peer, %error, "refusing a call from a device"),
++        }
++    }
++
+     /// The hands-free call a peer means by `call_id`: one of ours, or the one with the number
+     /// of that call in some device's `CallState`.
+     fn hands_free_call(&self, call_id: &str) -> Option<String> {
+diff --git a/src/peer/runtime/event_loop.rs b/src/peer/runtime/event_loop.rs
+index 8773dde..3d8443e 100644
+--- a/src/peer/runtime/event_loop.rs
++++ b/src/peer/runtime/event_loop.rs
+@@ -25,6 +25,7 @@ use super::pending::PendingRequests;
+ use super::PeerRuntimeError;
+ use crate::bluetooth::telephony::TelephonyJob;
+ use crate::discovery::Advertiser;
++use crate::features::dials::IncomingDial;
+ use crate::features::links::IncomingLink;
+ use crate::ipc::proto::{DeviceId, DeviceInfo, PairingOffer};
+ use crate::ipc::server::{DaemonEvent, Responder};
+@@ -46,6 +47,7 @@ pub(super) struct Services {
+     pub(super) advertiser: Advertiser,
+     pub(super) telephony: mpsc::Sender<TelephonyJob>,
+     pub(super) incoming_links: mpsc::Sender<IncomingLink>,
++    pub(super) incoming_dials: mpsc::Sender<IncomingDial>,
+ }
+ 
+ /// IPC requests answered by a later node event rather than by the command itself.
+diff --git a/src/peer/runtime/setup.rs b/src/peer/runtime/setup.rs
+index caf2451..63970c9 100644
+--- a/src/peer/runtime/setup.rs
++++ b/src/peer/runtime/setup.rs
+@@ -130,6 +130,7 @@ impl PeerLoop {
+             advertiser,
+             telephony,
+             incoming_links,
++            incoming_dials,
+             mut media,
+         } = services;
+         media.attach(RuntimeWaker::new(Arc::clone(&wakeup)));
+@@ -143,6 +144,7 @@ impl PeerLoop {
+                 advertiser,
+                 telephony,
+                 incoming_links,
++                incoming_dials,
+             },
+             streams: ActiveStreams::new(media),
+             features,
+diff --git a/tests/support/mod.rs b/tests/support/mod.rs
+index 8d8bf58..514e2e0 100644
+--- a/tests/support/mod.rs
++++ b/tests/support/mod.rs
+@@ -133,6 +133,7 @@ impl Daemon {
+         let ipc_directory = home.ipc_directory();
+         let (controls, receivers) = LocalControls::channels();
+         let (incoming_links, links) = mpsc::channel(LINK_QUEUE_DEPTH);
++        let (incoming_dials, _dials) = mpsc::channel(1);
+         let (started, ready) = std_mpsc::channel();
+         let (shutdown, stop) = oneshot::channel::<()>();
+         let directory = ipc_directory.clone();
+@@ -152,6 +153,7 @@ impl Daemon {
+                     advertiser: discovery::channels().advertiser,
+                     telephony,
+                     incoming_links,
++                    incoming_dials,
+                     media,
+                 };
+                 started.send(peer).expect("started");
+-- 
+2.54.0 (Apple Git-157)
+

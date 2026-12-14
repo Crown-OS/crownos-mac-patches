@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(layered): drop only bad keys, and keep a damaged file on
+ save
+
+One bad value made the whole section fall back to defaults, and a
+broken or misspelt agents trust list fell back to the default trusted
+programs. A save after that erased the user's other choices.
+
+Now a bad key drops only that key. A lost or misspelt trust list trusts
+nobody. save refuses to replace a file that does not parse, and keeps a
+<section>.ron.damaged copy before it replaces a file with bad values.
+
+Fixes audit findings crownos-config H1 and H2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/layered/mod.rs    |   1 +
+ src/layered/read.rs   |  32 ++++++--
+ src/layered/repair.rs | 170 ++++++++++++++++++++++++++++++++++++++++++
+ src/layered/write.rs  |  35 +++++++++
+ src/section_keys.rs   |   8 ++
+ tests/e2e.rs          |  55 ++++++++++++++
+ 6 files changed, 294 insertions(+), 7 deletions(-)
+ create mode 100644 src/layered/repair.rs
+
+diff --git a/src/layered/mod.rs b/src/layered/mod.rs
+index 7534d26..d2f226e 100644
+--- a/src/layered/mod.rs
++++ b/src/layered/mod.rs
+@@ -5,6 +5,7 @@
+ mod loaded_defaults;
+ mod migrate;
+ mod read;
++mod repair;
+ mod user_file;
+ mod validate;
+ mod write;
+diff --git a/src/layered/read.rs b/src/layered/read.rs
+index 5359239..818a045 100644
+--- a/src/layered/read.rs
++++ b/src/layered/read.rs
+@@ -4,7 +4,7 @@ use serde::Serialize;
+ use serde::de::DeserializeOwned;
+ 
+ use super::write::write_user_file;
+-use super::{loaded_defaults, migrate, user_file};
++use super::{loaded_defaults, migrate, repair, user_file};
+ use crate::layers::SectionFiles;
+ use crate::patch::PatchError;
+ use crate::section_keys::SectionKeys;
+@@ -29,6 +29,12 @@ pub(crate) fn read_section<T: DeserializeOwned + Serialize + Default>(
+     let defaults: T = default_keys.parse_value().unwrap_or_default();
+     let canonical_defaults = SectionKeys::of_value(&defaults).unwrap_or_default();
+     loaded_defaults::remember(section, canonical_defaults.clone());
++    // What a reader gets when the user's file cannot be used at all.
++    let fail_closed = || {
++        repair::fail_closed_defaults(section, &default_keys)
++            .parse_value()
++            .unwrap_or_default()
++    };
+ 
+     let user_text = match std::fs::read_to_string(&files.user) {
+         Ok(text) => text,
+@@ -42,7 +48,7 @@ pub(crate) fn read_section<T: DeserializeOwned + Serialize + Default>(
+         }
+         Err(error) => {
+             return Err(Fallback {
+-                defaults,
++                defaults: fail_closed(),
+                 error: error.into(),
+             });
+         }
+@@ -51,11 +57,12 @@ pub(crate) fn read_section<T: DeserializeOwned + Serialize + Default>(
+         Ok(keys) => keys,
+         Err(error) => {
+             return Err(Fallback {
+-                defaults,
++                defaults: fail_closed(),
+                 error: unparseable(section, &error),
+             });
+         }
+     };
++    let written = user_keys.clone();
+     let user_keys = if migrate::keeps_user_file(files) {
+         if user_file::has_outdated_defaults(&user_text, &canonical_defaults) {
+             let _ = write_user_file(section, files, &user_keys, &canonical_defaults);
+@@ -70,10 +77,21 @@ pub(crate) fn read_section<T: DeserializeOwned + Serialize + Default>(
+             user_keys,
+         )
+     };
+-    match default_keys.overlaid(user_keys).parse_value() {
+-        Ok(value) => Ok(value),
+-        Err(error) => Err(Fallback {
+-            defaults,
++    let repaired = repair::usable_user_keys::<T>(section, &default_keys, user_keys, &written);
++    let merged = default_keys.clone().overlaid(repaired.keys).parse_value();
++    match (merged, repaired.problem) {
++        (Ok(value), None) => Ok(value),
++        // A reader that accepts a fallback gets the keys of the user that are
++        // good; a strict reader gets the error.
++        (Ok(value), Some(problem)) => Err(Fallback {
++            defaults: value,
++            error: PatchError::Unparseable {
++                section: section.to_owned(),
++                message: problem,
++            },
++        }),
++        (Err(error), _) => Err(Fallback {
++            defaults: fail_closed(),
+             error: unparseable(section, &error),
+         }),
+     }
+diff --git a/src/layered/repair.rs b/src/layered/repair.rs
+new file mode 100644
+index 0000000..2c3eccc
+--- /dev/null
++++ b/src/layered/repair.rs
+@@ -0,0 +1,170 @@
++//! What a read keeps of a user file with mistakes in it.
++//!
++//! A key with a value that does not parse is dropped, and the other keys of
++//! the user stay. Some keys must not fall back to a permissive default: the
++//! programs that `agents` trusts are such a key. When the user's value of such
++//! a key cannot be used, or when a misspelt key in the file may be that key,
++//! the key gets its fail-closed value.
++
++use serde::de::DeserializeOwned;
++
++use crate::patch::PatchError;
++use crate::schema::{SECTIONS, check_value};
++use crate::section_keys::SectionKeys;
++
++/// `(section, key, value)`: the value a key gets when the user's own value is
++/// lost.
++const FAIL_CLOSED_KEYS: &[(&str, &str, &str)] = &[("agents", "trusted_executables", "[]")];
++
++/// The default layers with the fail-closed values on top, for a user file
++/// that cannot be read at all.
++pub(super) fn fail_closed_defaults(section: &str, default_keys: &SectionKeys) -> SectionKeys {
++    let mut keys = default_keys.clone();
++    for (_, key, value) in fail_closed_keys(section) {
++        keys.set(key, value);
++    }
++    keys
++}
++
++/// `user_keys` without the keys whose value does not parse on top of
++/// `default_keys`, with fail-closed values where a security key was lost.
++pub(super) struct Repaired {
++    pub keys: SectionKeys,
++    /// What was wrong, or `None` when the user's keys are used as they are.
++    pub problem: Option<String>,
++}
++
++///
++/// `written` is the file as the user wrote it, before migration; a misspelt
++/// key is looked for there.
++pub(super) fn usable_user_keys<T: DeserializeOwned>(
++    section: &str,
++    default_keys: &SectionKeys,
++    mut user_keys: SectionKeys,
++    written: &SectionKeys,
++) -> Repaired {
++    let parses = |keys: &SectionKeys| {
++        default_keys
++            .clone()
++            .overlaid(keys.clone())
++            .parse_value::<T>()
++            .is_ok()
++    };
++    let mut dropped = Vec::new();
++    if !parses(&user_keys) {
++        let all = user_keys.clone();
++        user_keys.retain(|key, _| {
++            let mut alone = all.clone();
++            alone.retain(|name, _| name == key);
++            let usable = parses(&alone);
++            if !usable {
++                dropped.push(key.to_owned());
++            }
++            usable
++        });
++    }
++    let has_unknown_key = SECTIONS.contains(&section)
++        && written.entries().any(|(key, value)| {
++            matches!(
++                check_value(section, key, value),
++                Err(PatchError::UnknownKey { .. })
++            )
++        });
++    let mut closed = Vec::new();
++    for (_, key, value) in fail_closed_keys(section) {
++        let lost = dropped.iter().any(|name| name == key);
++        let maybe_misspelt = has_unknown_key && !user_keys.contains(key);
++        if lost || maybe_misspelt {
++            user_keys.set(key, value);
++            closed.push(*key);
++        }
++    }
++    let problem = match (dropped.is_empty(), closed.is_empty()) {
++        (true, true) => None,
++        _ => Some(format!(
++            "ignored keys with values that do not parse: [{}]; keys set to their safe value: [{}]",
++            dropped.join(", "),
++            closed.join(", ")
++        )),
++    };
++    Repaired {
++        keys: user_keys,
++        problem,
++    }
++}
++
++fn fail_closed_keys(
++    section: &str,
++) -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> + '_ {
++    FAIL_CLOSED_KEYS
++        .iter()
++        .filter(move |(fail_closed_section, _, _)| *fail_closed_section == section)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::schema::{Agents, Appearance};
++
++    fn keys(text: &str) -> SectionKeys {
++        match SectionKeys::parse(text) {
++            Ok(keys) => keys,
++            Err(error) => panic!("{text}: {error}"),
++        }
++    }
++
++    fn agents(user: &str) -> Agents {
++        let user =
++            usable_user_keys::<Agents>("agents", &SectionKeys::default(), keys(user), &keys(user))
++                .keys;
++        match user.parse_value() {
++            Ok(agents) => agents,
++            Err(error) => panic!("{error}"),
++        }
++    }
++
++    #[test]
++    fn one_bad_key_keeps_the_other_keys_of_the_user() {
++        let agents = agents(
++            r#"(trusted_executables: ["/usr/bin/crown-contextd"], ask_for_app_access: "no")"#,
++        );
++        assert_eq!(agents.trusted_executables, ["/usr/bin/crown-contextd"]);
++        assert_eq!(
++            agents.ask_for_app_access,
++            Agents::default().ask_for_app_access
++        );
++    }
++
++    #[test]
++    fn a_lost_or_misspelt_trust_list_trusts_nobody() {
++        assert!(
++            agents(r#"(trusted_executables: "all")"#)
++                .trusted_executables
++                .is_empty()
++        );
++        assert!(
++            agents("(trusted_executable: [])")
++                .trusted_executables
++                .is_empty()
++        );
++        let defaults = fail_closed_defaults("agents", &SectionKeys::default());
++        let fallback: Agents = match defaults.parse_value() {
++            Ok(agents) => agents,
++            Err(error) => panic!("{error}"),
++        };
++        assert!(fallback.trusted_executables.is_empty());
++    }
++
++    #[test]
++    fn other_sections_only_drop_the_bad_key() {
++        let user = usable_user_keys::<Appearance>(
++            "appearance",
++            &SectionKeys::default(),
++            keys(r#"(bar_height: "tall", dark_mode: true)"#),
++            &SectionKeys::default(),
++        )
++        .keys;
++        assert!(!user.contains("bar_height"));
++        assert_eq!(user.get("dark_mode"), Some("true"));
++    }
++}
+diff --git a/src/layered/write.rs b/src/layered/write.rs
+index bcd586d..c071ae9 100644
+--- a/src/layered/write.rs
++++ b/src/layered/write.rs
+@@ -17,6 +17,7 @@ pub(crate) fn write_section<T: Serialize + DeserializeOwned + Default>(
+     files: &SectionFiles,
+     value: &T,
+ ) -> io::Result<()> {
++    keep_damaged_user_file::<T>(section, files)?;
+     let mut user_changes = SectionKeys::of_value(value).map_err(invalid_data)?;
+     let defaults =
+         loaded_defaults::recall(section).unwrap_or_else(|| current_canonical_defaults::<T>(files));
+@@ -26,6 +27,40 @@ pub(crate) fn write_section<T: Serialize + DeserializeOwned + Default>(
+     write_user_file(section, files, &user_changes, &defaults)
+ }
+ 
++/// Refuses to replace a user file that does not parse: the user may be
++/// halfway through an edit, and the file holds all of the user's choices. A
++/// file that parses but has keys with bad values is copied to
++/// `<section>.ron.damaged` first, because the save replaces those values.
++fn keep_damaged_user_file<T: DeserializeOwned>(
++    section: &str,
++    files: &SectionFiles,
++) -> io::Result<()> {
++    let text = match std::fs::read_to_string(&files.user) {
++        Ok(text) => text,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++        Err(error) => return Err(error),
++    };
++    let user_keys = SectionKeys::parse(&text).map_err(|error| {
++        io::Error::new(
++            io::ErrorKind::InvalidData,
++            format!(
++                "{} does not parse, so it is not replaced: {error}",
++                files.user.display()
++            ),
++        )
++    })?;
++    let repaired = super::repair::usable_user_keys::<T>(
++        section,
++        &read_default_layers(files),
++        user_keys.clone(),
++        &user_keys,
++    );
++    if repaired.problem.is_some() {
++        std::fs::copy(&files.user, files.user.with_extension("ron.damaged"))?;
++    }
++    Ok(())
++}
++
+ /// Like [`write_section`] for an edit of single keys, such as a theme that
+ /// sets a key and later sets it back: a key that the edit sets to its default
+ /// leaves the user's file, so the file is the same as before the theme.
+diff --git a/src/section_keys.rs b/src/section_keys.rs
+index f1904e2..52e4fe8 100644
+--- a/src/section_keys.rs
++++ b/src/section_keys.rs
+@@ -77,6 +77,14 @@ impl SectionKeys {
+         }
+     }
+ 
++    /// Sets `key` to the RON text `value`.
++    pub fn set(&mut self, key: &str, value: &str) {
++        match self.entries.iter_mut().find(|(name, _)| name == key) {
++            Some(entry) => entry.1 = value.to_owned(),
++            None => self.entries.push((key.to_owned(), value.to_owned())),
++        }
++    }
++
+     pub fn overlaid(mut self, higher: Self) -> Self {
+         self.overlay(higher);
+         self
+diff --git a/tests/e2e.rs b/tests/e2e.rs
+index 231fe97..932e6a9 100644
+--- a/tests/e2e.rs
++++ b/tests/e2e.rs
+@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::mpsc::{Receiver, channel};
+ use std::time::Duration;
+ 
++use crownos_config::schema::Agents;
+ use crownos_config::*;
+ 
+ /// How long to wait for a notification that should arrive.
+@@ -23,6 +24,8 @@ fn e2e() {
+     check_external_edit_breaks_the_hash();
+     check_unparseable_file_is_not_clobbered();
+     check_unknown_user_key_across_writes();
++    check_bad_key_keeps_other_choices_and_save_keeps_a_copy();
++    check_save_does_not_replace_an_unparseable_file();
+     check_watcher();
+     check_key_watcher();
+ 
+@@ -313,6 +316,58 @@ fn check_unknown_user_key_across_writes() {
+     std::fs::remove_file(path_for(Compositor::SECTION)).expect("remove compositor file");
+ }
+ 
++/// One bad value costs only its own key, and a save after it keeps a copy of
++/// the damaged file.
++fn check_bad_key_keeps_other_choices_and_save_keeps_a_copy() {
++    write(
++        Agents::SECTION,
++        br#"(trusted_executables: ["/usr/bin/crown-contextd"], ask_for_app_access: "no")"#,
++    );
++    let agents: Agents = load(Agents::SECTION);
++    assert_eq!(agents.trusted_executables, ["/usr/bin/crown-contextd"]);
++    assert!(
++        load_strict::<Agents>(Agents::SECTION).is_err(),
++        "a strict reader still refuses"
++    );
++
++    save(Agents::SECTION, &agents).expect("save agents");
++    let after_save = String::from_utf8_lossy(&read(Agents::SECTION)).into_owned();
++    assert!(
++        after_save.contains("/usr/bin/crown-contextd"),
++        "{after_save}"
++    );
++    let damaged = path_for(Agents::SECTION).with_extension("ron.damaged");
++    let copy = std::fs::read_to_string(&damaged).expect("a copy of the damaged file");
++    assert!(copy.contains("\"no\""), "{copy}");
++
++    write(Agents::SECTION, b"(trusted_executable: [])");
++    let misspelt: Agents = load(Agents::SECTION);
++    assert!(
++        misspelt.trusted_executables.is_empty(),
++        "a misspelt trust list trusts nobody"
++    );
++
++    write(Agents::SECTION, b"this is not RON at all");
++    let unreadable: Agents = load(Agents::SECTION);
++    assert!(
++        unreadable.trusted_executables.is_empty(),
++        "an unreadable trust list trusts nobody"
++    );
++
++    std::fs::remove_file(path_for(Agents::SECTION)).expect("remove agents file");
++    std::fs::remove_file(damaged).expect("remove the copy");
++}
++
++/// A save refuses to replace a file that does not parse.
++fn check_save_does_not_replace_an_unparseable_file() {
++    let garbage = b"(startup: [\"half an edit\"";
++    write(Compositor::SECTION, garbage);
++    let compositor: Compositor = load(Compositor::SECTION);
++    assert!(save(Compositor::SECTION, &compositor).is_err());
++    assert_eq!(read(Compositor::SECTION), garbage);
++    std::fs::remove_file(path_for(Compositor::SECTION)).expect("remove compositor file");
++}
++
+ /// The watcher delivers external edits, but not our own writes.
+ fn check_watcher() {
+     let (tx, rx) = channel();
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: ask before dangerous static contributions take effect
+
+Static contributions such as compositor.session_startup took effect
+before the user granted them, a Sensitive capability could reach them,
+and a grant survived an update that widened the capability.
+
+Now static changes wait for a grant, compositor keys are allow-listed,
+grants are keyed by capability scope, and consent runs the root-owned
+dialog program directly instead of asking over the session bus.
+
+Fixes audit findings crownos-plugins 1, 2 and 3.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ Cargo.lock                     | 483 ---------------------------------
+ daemon/Cargo.toml              |   1 -
+ daemon/src/daemon/commands.rs  |   6 +
+ daemon/src/daemon/lifecycle.rs |  91 ++++++-
+ daemon/src/daemon/mod.rs       |   3 +
+ daemon/src/daemon/rpc.rs       |   1 +
+ daemon/src/journal/apply.rs    |  11 +
+ daemon/src/prompts.rs          | 121 +++++----
+ daemon/src/vm/tests.rs         |   2 +-
+ daemon/tests/e2e.rs            |  52 +++-
+ model/src/capability.rs        |  43 ++-
+ model/src/config_access.rs     |  56 +++-
+ 12 files changed, 319 insertions(+), 551 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index fdd323a..11e829e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -94,143 +94,6 @@ version = "0.7.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+ 
+-[[package]]
+-name = "async-broadcast"
+-version = "0.7.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "435a87a52755b8f27fcf321ac4f04b2802e337c8c4872923137471ec39c37532"
+-dependencies = [
+- "event-listener",
+- "event-listener-strategy",
+- "futures-core",
+- "pin-project-lite",
+-]
+-
+-[[package]]
+-name = "async-channel"
+-version = "2.5.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
+-dependencies = [
+- "concurrent-queue",
+- "event-listener-strategy",
+- "futures-core",
+- "pin-project-lite",
+-]
+-
+-[[package]]
+-name = "async-executor"
+-version = "1.14.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c96bf972d85afc50bf5ab8fe2d54d1586b4e0b46c97c50a0c9e71e2f7bcd812a"
+-dependencies = [
+- "async-task",
+- "concurrent-queue",
+- "fastrand",
+- "futures-lite",
+- "pin-project-lite",
+- "slab",
+-]
+-
+-[[package]]
+-name = "async-io"
+-version = "2.6.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
+-dependencies = [
+- "autocfg",
+- "cfg-if",
+- "concurrent-queue",
+- "futures-io",
+- "futures-lite",
+- "parking",
+- "polling",
+- "rustix 1.1.5",
+- "slab",
+- "windows-sys 0.61.2",
+-]
+-
+-[[package]]
+-name = "async-lock"
+-version = "3.4.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "290f7f2596bd5b78a9fec8088ccd89180d7f9f55b94b0576823bbbdc72ee8311"
+-dependencies = [
+- "event-listener",
+- "event-listener-strategy",
+- "pin-project-lite",
+-]
+-
+-[[package]]
+-name = "async-process"
+-version = "2.5.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "fc50921ec0055cdd8a16de48773bfeec5c972598674347252c0399676be7da75"
+-dependencies = [
+- "async-channel",
+- "async-io",
+- "async-lock",
+- "async-signal",
+- "async-task",
+- "blocking",
+- "cfg-if",
+- "event-listener",
+- "futures-lite",
+- "rustix 1.1.5",
+-]
+-
+-[[package]]
+-name = "async-recursion"
+-version = "1.2.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 3.0.6",
+-]
+-
+-[[package]]
+-name = "async-signal"
+-version = "0.2.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "52b5aaafa020cf5053a01f2a60e8ff5dccf550f0f77ec54a4e47285ac2bab485"
+-dependencies = [
+- "async-io",
+- "async-lock",
+- "atomic-waker",
+- "cfg-if",
+- "futures-core",
+- "futures-io",
+- "rustix 1.1.5",
+- "signal-hook-registry",
+- "slab",
+- "windows-sys 0.61.2",
+-]
+-
+-[[package]]
+-name = "async-task"
+-version = "4.7.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8b75356056920673b02621b35afd0f7dda9306d03c79a30f5c56c44cf256e3de"
+-
+-[[package]]
+-name = "async-trait"
+-version = "0.1.92"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 3.0.6",
+-]
+-
+-[[package]]
+-name = "atomic-waker"
+-version = "1.1.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+-
+ [[package]]
+ name = "autocfg"
+ version = "1.5.1"
+@@ -271,19 +134,6 @@ dependencies = [
+  "generic-array",
+ ]
+ 
+-[[package]]
+-name = "blocking"
+-version = "1.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a70e4329df6cb94385eed412ec92375c3cdd8a6e502493d1229b6414e4036dfa"
+-dependencies = [
+- "async-channel",
+- "async-task",
+- "futures-io",
+- "futures-lite",
+- "piper",
+-]
+-
+ [[package]]
+ name = "bstr"
+ version = "1.13.1"
+@@ -622,7 +472,6 @@ dependencies = [
+  "tracing-subscriber",
+  "ureq",
+  "wayland-client",
+- "zbus",
+ ]
+ 
+ [[package]]
+@@ -710,39 +559,6 @@ version = "0.6.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+ 
+-[[package]]
+-name = "endi"
+-version = "1.1.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
+-
+-[[package]]
+-name = "enumflags2"
+-version = "0.7.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+-dependencies = [
+- "enumflags2_derive",
+- "serde",
+-]
+-
+-[[package]]
+-name = "enumflags2_derive"
+-version = "0.7.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.119",
+-]
+-
+-[[package]]
+-name = "equivalent"
+-version = "1.0.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+-
+ [[package]]
+ name = "errno"
+ version = "0.3.14"
+@@ -762,26 +578,6 @@ dependencies = [
+  "num-traits",
+ ]
+ 
+-[[package]]
+-name = "event-listener"
+-version = "5.4.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
+-dependencies = [
+- "parking",
+- "pin-project-lite",
+-]
+-
+-[[package]]
+-name = "event-listener-strategy"
+-version = "0.5.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
+-dependencies = [
+- "event-listener",
+- "pin-project-lite",
+-]
+-
+ [[package]]
+ name = "fastrand"
+ version = "2.5.0"
+@@ -836,25 +632,6 @@ version = "0.3.34"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+ 
+-[[package]]
+-name = "futures-io"
+-version = "0.3.34"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+-
+-[[package]]
+-name = "futures-lite"
+-version = "2.6.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+-dependencies = [
+- "fastrand",
+- "futures-core",
+- "futures-io",
+- "parking",
+- "pin-project-lite",
+-]
+-
+ [[package]]
+ name = "futures-task"
+ version = "0.3.34"
+@@ -928,12 +705,6 @@ dependencies = [
+  "thiserror 2.0.21",
+ ]
+ 
+-[[package]]
+-name = "hashbrown"
+-version = "0.17.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+-
+ [[package]]
+ name = "heck"
+ version = "0.5.0"
+@@ -946,12 +717,6 @@ version = "0.5.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+ 
+-[[package]]
+-name = "hex"
+-version = "0.4.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+-
+ [[package]]
+ name = "http"
+ version = "1.5.0"
+@@ -998,16 +763,6 @@ version = "0.15.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
+ 
+-[[package]]
+-name = "indexmap"
+-version = "2.14.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+-dependencies = [
+- "equivalent",
+- "hashbrown",
+-]
+-
+ [[package]]
+ name = "inotify"
+ version = "0.11.5"
+@@ -1200,15 +955,6 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
+-[[package]]
+-name = "memoffset"
+-version = "0.9.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+-dependencies = [
+- "autocfg",
+-]
+-
+ [[package]]
+ name = "miniz_oxide"
+ version = "0.9.1"
+@@ -1330,22 +1076,6 @@ version = "0.2.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+ 
+-[[package]]
+-name = "ordered-stream"
+-version = "0.2.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
+-dependencies = [
+- "futures-core",
+- "pin-project-lite",
+-]
+-
+-[[package]]
+-name = "parking"
+-version = "2.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
+-
+ [[package]]
+ name = "parking_lot"
+ version = "0.12.5"
+@@ -1387,17 +1117,6 @@ version = "0.2.17"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+ 
+-[[package]]
+-name = "piper"
+-version = "0.2.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c835479a4443ded371d6c535cbfd8d31ad92c5d23ae9770a61bc155e4992a3c1"
+-dependencies = [
+- "atomic-waker",
+- "fastrand",
+- "futures-io",
+-]
+-
+ [[package]]
+ name = "pkg-config"
+ version = "0.3.34"
+@@ -1439,15 +1158,6 @@ dependencies = [
+  "serde",
+ ]
+ 
+-[[package]]
+-name = "proc-macro-crate"
+-version = "3.5.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+-dependencies = [
+- "toml_edit",
+-]
+-
+ [[package]]
+ name = "proc-macro2"
+ version = "1.0.107"
+@@ -1721,17 +1431,6 @@ dependencies = [
+  "syn 3.0.6",
+ ]
+ 
+-[[package]]
+-name = "serde_repr"
+-version = "0.1.21"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8d3b1629de253c70a0508c3899572da79ca359fdab27c7920ff00406df418906"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 3.0.6",
+-]
+-
+ [[package]]
+ name = "sha2"
+ version = "0.10.9"
+@@ -1758,16 +1457,6 @@ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
+-[[package]]
+-name = "signal-hook-registry"
+-version = "1.4.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+-dependencies = [
+- "errno",
+- "libc",
+-]
+-
+ [[package]]
+ name = "simd-adler32"
+ version = "0.3.10"
+@@ -1989,36 +1678,6 @@ dependencies = [
+  "syn 3.0.6",
+ ]
+ 
+-[[package]]
+-name = "toml_datetime"
+-version = "1.1.1+spec-1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
+-dependencies = [
+- "serde_core",
+-]
+-
+-[[package]]
+-name = "toml_edit"
+-version = "0.25.15+spec-1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
+-dependencies = [
+- "indexmap",
+- "toml_datetime",
+- "toml_parser",
+- "winnow",
+-]
+-
+-[[package]]
+-name = "toml_parser"
+-version = "1.1.3+spec-1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
+-dependencies = [
+- "winnow",
+-]
+-
+ [[package]]
+ name = "tracing"
+ version = "0.1.44"
+@@ -2092,17 +1751,6 @@ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+ 
+-[[package]]
+-name = "uds_windows"
+-version = "1.2.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
+-dependencies = [
+- "memoffset",
+- "tempfile",
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.26"
+@@ -2180,17 +1828,6 @@ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+ 
+-[[package]]
+-name = "uuid"
+-version = "1.27.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
+-dependencies = [
+- "js-sys",
+- "serde_core",
+- "wasm-bindgen",
+-]
+-
+ [[package]]
+ name = "valuable"
+ version = "0.1.1"
+@@ -2614,15 +2251,6 @@ version = "0.53.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+ 
+-[[package]]
+-name = "winnow"
+-version = "1.0.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
+-dependencies = [
+- "memchr",
+-]
+-
+ [[package]]
+ name = "xattr"
+ version = "1.6.1"
+@@ -2633,76 +2261,6 @@ dependencies = [
+  "rustix 1.1.5",
+ ]
+ 
+-[[package]]
+-name = "zbus"
+-version = "5.19.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+-dependencies = [
+- "async-broadcast",
+- "async-executor",
+- "async-io",
+- "async-lock",
+- "async-process",
+- "async-recursion",
+- "async-task",
+- "async-trait",
+- "blocking",
+- "enumflags2",
+- "event-listener",
+- "futures-core",
+- "futures-lite",
+- "hex",
+- "libc",
+- "ordered-stream",
+- "rustix 1.1.5",
+- "serde",
+- "serde_repr",
+- "tracing",
+- "uds_windows",
+- "uuid",
+- "windows-sys 0.61.2",
+- "winnow",
+- "zbus_macros",
+- "zbus_names",
+- "zvariant",
+-]
+-
+-[[package]]
+-name = "zbus_macros"
+-version = "5.19.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+-dependencies = [
+- "proc-macro-crate",
+- "proc-macro2",
+- "quote",
+- "syn 3.0.6",
+- "zbus_names",
+- "zvariant",
+- "zvariant_utils",
+-]
+-
+-[[package]]
+-name = "zbus_names"
+-version = "4.3.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d8bf88b4a3ff53e883001e0e0115b297a9d53c31b9c1edd2bfdd853e3428624e"
+-dependencies = [
+- "serde",
+- "winnow",
+- "zvariant",
+-]
+-
+-[[package]]
+-name = "zcheapstr"
+-version = "1.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
+-dependencies = [
+- "serde",
+-]
+-
+ [[package]]
+ name = "zeroize"
+ version = "1.9.0"
+@@ -2714,44 +2272,3 @@ name = "zlib-rs"
+ version = "0.6.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+-
+-[[package]]
+-name = "zvariant"
+-version = "5.15.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c1d34c27cc6cdd1f458427519dd6b8612f7b7e3f7b9a0b2355d041dda9869147"
+-dependencies = [
+- "endi",
+- "enumflags2",
+- "serde",
+- "winnow",
+- "zcheapstr",
+- "zvariant_derive",
+- "zvariant_utils",
+-]
+-
+-[[package]]
+-name = "zvariant_derive"
+-version = "5.15.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "864155e69b4352db0c7f374917bf45d1e0c8d17659c8b3dbf9795f3673f8c497"
+-dependencies = [
+- "proc-macro-crate",
+- "proc-macro2",
+- "quote",
+- "syn 3.0.6",
+- "zvariant_utils",
+-]
+-
+-[[package]]
+-name = "zvariant_utils"
+-version = "4.2.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "serde",
+- "syn 3.0.6",
+- "winnow",
+-]
+diff --git a/daemon/Cargo.toml b/daemon/Cargo.toml
+index 199411c..4e61614 100644
+--- a/daemon/Cargo.toml
++++ b/daemon/Cargo.toml
+@@ -23,7 +23,6 @@ crownos-protocols = { path = "../../crownos-protocols", features = ["client"] }
+ rustix = { version = "1", features = ["fs"] }
+ sha2 = "0.10"
+ wayland-client = "0.31"
+-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+ ron = { workspace = true }
+ serde = { workspace = true }
+ thiserror = { workspace = true }
+diff --git a/daemon/src/daemon/commands.rs b/daemon/src/daemon/commands.rs
+index c810dc2..83c35b7 100644
+--- a/daemon/src/daemon/commands.rs
++++ b/daemon/src/daemon/commands.rs
+@@ -483,6 +483,12 @@ impl Daemon {
+             self.store.set_decision(id, grant, Some(decision));
+             self.outbox.entities = true;
+         }
++        let waited = self
++            .waiting_changes
++            .remove(&(id.to_owned(), grant.to_owned()));
++        if waited && decision == Some(Decision::Granted) {
++            self.reapply_static_changes(id);
++        }
+         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked)
+             .into_iter()
+             .partition(|parked| parked.entity == id && parked.grant == grant);
+diff --git a/daemon/src/daemon/lifecycle.rs b/daemon/src/daemon/lifecycle.rs
+index ce61605..2c383eb 100644
+--- a/daemon/src/daemon/lifecycle.rs
++++ b/daemon/src/daemon/lifecycle.rs
+@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
+ use std::collections::HashMap;
+ 
+ use anyhow::{Context, Result, anyhow};
+-use crownplugin_model::{Capability, Manifest};
++use crownplugin_model::{Capability, ConfigAccess, Level, Manifest, config_access};
+ use crownplugin_proto::{EntityStatus, LogLevel};
+ use tracing::{info, warn};
+ 
+-use super::{Daemon, Running};
++use super::{Daemon, Permit, Running};
+ use crate::changes;
+ use crate::journal::{self, Change, Journal, Phase};
+ use crate::store;
+@@ -89,11 +89,7 @@ impl Daemon {
+         };
+         let package = entry.package.clone();
+         let result = (|| -> Result<Vec<String>> {
+-            let (changes, warnings) = match &package.manifest {
+-                Manifest::Theme(theme) => (changes::theme_changes(&package, theme)?, Vec::new()),
+-                Manifest::Plugin(plugin) => changes::plugin_changes(plugin)?,
+-            };
+-            self.apply_changes(id, changes)?;
++            let warnings = self.apply_static_changes(id)?;
+             if matches!(&package.manifest, Manifest::Theme(theme) if !theme.assets.fonts.is_empty())
+             {
+                 refresh_font_cache();
+@@ -123,6 +119,87 @@ impl Daemon {
+         self.log(id, LogLevel::Info, "disabled".into());
+     }
+ 
++    /// Makes the changes the manifest of `id` asks for, as far as the user
++    /// allowed them. Returns warnings about the changes that were not made.
++    fn apply_static_changes(&mut self, id: &str) -> Result<Vec<String>> {
++        let package = self
++            .registry
++            .get(id)
++            .map(|entry| entry.package.clone())
++            .ok_or_else(|| anyhow!("{id} is not installed"))?;
++        let (changes, mut warnings) = match &package.manifest {
++            Manifest::Theme(theme) => (changes::theme_changes(&package, theme)?, Vec::new()),
++            Manifest::Plugin(plugin) => changes::plugin_changes(plugin)?,
++        };
++        let changes = self.permitted_changes(id, changes, &mut warnings);
++        self.apply_changes(id, changes)?;
++        Ok(warnings)
++    }
++
++    /// Keeps the changes `id` may make now. A change that needs a Sensitive or
++    /// Dangerous capability is made only after the user granted it. Until the
++    /// user answers, the change waits; [`Daemon::reapply_static_changes`] makes
++    /// it after a grant.
++    fn permitted_changes(
++        &mut self,
++        id: &str,
++        changes: Vec<Change>,
++        warnings: &mut Vec<String>,
++    ) -> Vec<Change> {
++        let mut permitted = Vec::with_capacity(changes.len());
++        for change in changes {
++            let capability = match change
++                .config_key()
++                .map(|(section, key)| config_access(section, key))
++            {
++                None | Some(ConfigAccess::Visual) => None,
++                Some(ConfigAccess::Needs(capability)) if capability.level() == Level::Safe => None,
++                Some(ConfigAccess::Needs(capability)) => Some(capability),
++                Some(ConfigAccess::Forbidden) => {
++                    warnings.push(format!("{change:?} is not allowed; not applied"));
++                    continue;
++                }
++            };
++            let Some(capability) = capability else {
++                permitted.push(change);
++                continue;
++            };
++            match self.permit(id, &capability) {
++                Permit::Granted => permitted.push(change),
++                Permit::Denied => warnings.push(format!(
++                    "\"{}\" was not allowed; its changes were not applied",
++                    capability.summary()
++                )),
++                Permit::Asked => {
++                    self.waiting_changes
++                        .insert((id.to_owned(), capability.grant_key().into_owned()));
++                }
++            }
++        }
++        permitted
++    }
++
++    /// Undoes the static changes of `id` and makes them again with the
++    /// current decisions, so a new grant adds its changes and a withdrawn one
++    /// removes them.
++    pub fn reapply_static_changes(&mut self, id: &str) {
++        if Journal::load(id).is_none() {
++            return;
++        }
++        self.restore_journal(id);
++        match self.apply_static_changes(id) {
++            Ok(warnings) => {
++                for warning in warnings {
++                    self.log(id, LogLevel::Warn, warning);
++                }
++            }
++            Err(error) => {
++                self.log(id, LogLevel::Error, format!("could not apply: {error:#}"));
++                self.restore_journal(id);
++            }
++        }
++    }
++
+     /// Record and make `changes` on behalf of `id`.
+     pub fn apply_changes(&mut self, id: &str, changes: Vec<Change>) -> Result<()> {
+         let dir = self.registry.get(id).map(|entry| entry.package.dir.clone());
+diff --git a/daemon/src/daemon/mod.rs b/daemon/src/daemon/mod.rs
+index d1ce3e0..211e706 100644
+--- a/daemon/src/daemon/mod.rs
++++ b/daemon/src/daemon/mod.rs
+@@ -67,6 +67,8 @@ pub struct Daemon {
+     pub outbox: Outbox,
+     pub parked: Vec<Parked>,
+     pub prompting: BTreeSet<(String, String)>,
++    /// `(entity, grant)` pairs whose static changes wait for the user's answer.
++    pub waiting_changes: BTreeSet<(String, String)>,
+     pub dev_pending: BTreeSet<String>,
+     pub ipc: Option<Rc<CalloopService>>,
+     pub compositor: Option<Link>,
+@@ -93,6 +95,7 @@ impl Daemon {
+             outbox: Outbox::default(),
+             parked: Vec::new(),
+             prompting: BTreeSet::new(),
++            waiting_changes: BTreeSet::new(),
+             dev_pending: BTreeSet::new(),
+             ipc: None,
+             compositor: None,
+diff --git a/daemon/src/daemon/rpc.rs b/daemon/src/daemon/rpc.rs
+index e3f57c4..2b07309 100644
+--- a/daemon/src/daemon/rpc.rs
++++ b/daemon/src/daemon/rpc.rs
+@@ -203,6 +203,7 @@ impl Handler for Daemon {
+     ) -> Result<(), RemoteError> {
+         self.registry.get(&id).ok_or_else(|| not_found(&id))?;
+         self.store.set_decision(&id, &capability, decision);
++        self.reapply_static_changes(&id);
+         self.restart_vm(&id);
+         self.outbox.entities = true;
+         self.schedule_flush();
+diff --git a/daemon/src/journal/apply.rs b/daemon/src/journal/apply.rs
+index 3e84430..ce1522b 100644
+--- a/daemon/src/journal/apply.rs
++++ b/daemon/src/journal/apply.rs
+@@ -46,6 +46,17 @@ pub enum Change {
+ }
+ 
+ impl Change {
++    /// The config key this change writes, as `(section, key)`.
++    pub fn config_key(&self) -> Option<(&str, &str)> {
++        match self {
++            Self::Set { section, key, .. }
++            | Self::MapSet { section, key, .. }
++            | Self::Insert { section, key, .. }
++            | Self::Replace { section, key, .. } => Some((section, key)),
++            _ => None,
++        }
++    }
++
+     fn section(&self) -> Option<&str> {
+         match self {
+             Self::Set { section, .. }
+diff --git a/daemon/src/prompts.rs b/daemon/src/prompts.rs
+index bd31984..6887881 100644
+--- a/daemon/src/prompts.rs
++++ b/daemon/src/prompts.rs
+@@ -1,60 +1,50 @@
+-//! Asking the user, through `org.freedesktop.impl.portal.Access` on the
+-//! CrownOS portal backend. Each prompt blocks a thread, never the loop.
+-
+-use std::collections::HashMap;
+-use std::sync::atomic::{AtomicU32, Ordering};
++//! Asking the user, through the root-owned consent dialog that
++//! xdg-desktop-portal-crownos installs. The daemon runs the dialog itself, so
++//! no D-Bus name is in the path and no other program of the user can answer
++//! in the user's place. Each prompt blocks a thread, never the loop.
+ 
+ use calloop::channel::Sender;
++use crownos_config::consent_dialog::ConsentQuestion;
+ use crownos_config::schema::Decision;
+ use crownplugin_model::{Capability, Level};
+-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+ 
+ use crate::daemon::Message;
+ 
+-const PORTAL: &str = "org.freedesktop.impl.portal.desktop.crownos";
+-const PATH: &str = "/org/freedesktop/portal/desktop";
+-const ACCESS: &str = "org.freedesktop.impl.portal.Access";
+-/// Read by the CrownOS portal to pick the warning style; other backends ignore it.
+-pub const LEVEL_OPTION: &str = "crownos-level";
+-
+-static NEXT: AtomicU32 = AtomicU32::new(1);
+-
+-fn dialog(app: &str, name: &str, capability: &Capability) -> zbus::Result<u32> {
+-    let connection = zbus::blocking::Connection::session()?;
+-    let handle = format!(
+-        "/org/freedesktop/portal/desktop/request/crownplugind/p{}",
+-        NEXT.fetch_add(1, Ordering::Relaxed)
+-    );
++fn question(name: &str, capability: &Capability) -> ConsentQuestion {
+     let dangerous = capability.level() == Level::Dangerous;
+-    let mut options: HashMap<&str, Value> = HashMap::new();
+-    options.insert("grant_label", Value::from("Allow"));
+-    options.insert("deny_label", Value::from("Don't Allow"));
+-    options.insert(
+-        LEVEL_OPTION,
+-        Value::from(if dangerous { "dangerous" } else { "sensitive" }),
+-    );
+-    let body = if dangerous {
++    let message = if dangerous {
+         "This gives the plugin powerful access to your computer. Only allow it if you trust where it came from."
+     } else {
+         "You can change this later in Settings → Plugins."
+     };
+-    let reply = connection.call_method(
+-        Some(PORTAL),
+-        PATH,
+-        Some(ACCESS),
+-        "AccessDialog",
+-        &(
+-            ObjectPath::try_from(handle.as_str())?,
+-            app,
+-            "",
+-            format!("Allow “{name}” to {}?", lower_first(&capability.summary())),
+-            name,
+-            body,
+-            options,
+-        ),
+-    )?;
+-    let (response, _results): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
+-    Ok(response)
++    ConsentQuestion {
++        dangerous,
++        title: format!("Allow “{name}” to {}?", lower_first(&capability.summary())),
++        message: message.to_owned(),
++        grant: "Allow".to_owned(),
++        deny: "Don't Allow".to_owned(),
++        options: Vec::new(),
++    }
++}
++
++/// The user's decision, or `None` when nobody could be asked.
++fn dialog(name: &str, capability: &Capability) -> Option<Decision> {
++    let question = question(name, capability);
++    let status = match question.command().status() {
++        Ok(status) => status,
++        Err(error) => {
++            tracing::warn!("cannot ask about {}: {error}", capability.grant_key());
++            return None;
++        }
++    };
++    match question.answer(status.code()) {
++        Ok(answer) if answer.granted => Some(Decision::Granted),
++        Ok(_) => Some(Decision::Denied),
++        Err(error) => {
++            tracing::warn!("cannot ask about {}: {error}", capability.grant_key());
++            None
++        }
++    }
+ }
+ 
+ fn lower_first(text: &str) -> String {
+@@ -70,15 +60,7 @@ pub fn ask(sender: Sender<Message>, id: &str, name: &str, capability: &Capabilit
+     let spawned = std::thread::Builder::new()
+         .name("prompt".into())
+         .spawn(move || {
+-            let decision = match dialog(&entity, &name, &capability) {
+-                Ok(0) => Some(Decision::Granted),
+-                Ok(1) => Some(Decision::Denied),
+-                Ok(_) => None,
+-                Err(error) => {
+-                    tracing::warn!("cannot ask about {}: {error}", capability.grant_key());
+-                    None
+-                }
+-            };
++            let decision = dialog(&name, &capability);
+             let _ = sender.send(Message::Answered {
+                 entity,
+                 grant: capability.grant_key().into_owned(),
+@@ -89,3 +71,34 @@ pub fn ask(sender: Sender<Message>, id: &str, name: &str, capability: &Capabilit
+         tracing::warn!("cannot start a prompt: {error}");
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_dangerous_capability_asks_with_the_warning_style() {
++        let question = question("Evil", &Capability::StartupConfig);
++        assert!(question.dangerous);
++        assert_eq!(
++            question.title,
++            "Allow “Evil” to run programs when you log in?"
++        );
++        assert!(question.arguments().contains(&"warning".to_owned()));
++    }
++
++    #[test]
++    fn only_the_grant_button_grants() {
++        let question = question("Notes", &Capability::Notify);
++        assert!(!question.dangerous);
++        let decide = |status| match question.answer(status) {
++            Ok(answer) => Some(answer.granted),
++            Err(_) => None,
++        };
++        assert_eq!(decide(Some(16)), Some(true));
++        assert_eq!(decide(Some(17)), Some(false));
++        assert_eq!(decide(Some(1)), Some(false));
++        assert_eq!(decide(Some(0)), None, "a crash is not a decline");
++        assert_eq!(decide(None), None);
++    }
++}
+diff --git a/daemon/src/vm/tests.rs b/daemon/src/vm/tests.rs
+index 4c8a694..9f2cd17 100644
+--- a/daemon/src/vm/tests.rs
++++ b/daemon/src/vm/tests.rs
+@@ -75,7 +75,7 @@ fn denied_and_undeclared_apis_do_not_exist() {
+     let (_dir, vm, _) = start(
+         "",
+         r#"Network(hosts: ["example.com"]), Notify"#,
+-        &["network"],
++        &["network:example.com"],
+     );
+     assert!(global(&vm, "http").is_nil(), "denied");
+     assert!(!global(&vm, "notify").is_nil(), "declared and undecided");
+diff --git a/daemon/tests/e2e.rs b/daemon/tests/e2e.rs
+index 9b3f2ef..804bb26 100644
+--- a/daemon/tests/e2e.rs
++++ b/daemon/tests/e2e.rs
+@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
+ use std::process::{Child, Command};
+ use std::time::{Duration, Instant};
+ 
+-use crownplugin_proto::{Host, SettingValue, Source, plugind};
++use crownplugin_proto::{Decision, Host, SettingValue, Source, plugind};
+ 
+ const TIMEOUT: Option<Duration> = Some(Duration::from_secs(20));
+ 
+@@ -40,6 +40,7 @@ impl Daemon {
+                 "DBUS_SESSION_BUS_ADDRESS",
+                 format!("unix:path={}", dir("no-bus").display()),
+             )
++            .env("CROWN_CONSENT_DIALOG", dir("no-dialog"))
+             .env("RUST_LOG", "warn")
+             .env_remove("WAYLAND_DISPLAY")
+             .spawn()
+@@ -246,3 +247,52 @@ fn active_lines(text: &str) -> String {
+         .collect::<Vec<_>>()
+         .join("\n")
+ }
++
++#[test]
++fn a_dangerous_static_change_waits_for_a_grant_and_goes_with_it() {
++    let mut daemon = Daemon::start();
++    let package = daemon.root.path().join("startup-plugin");
++    std::fs::create_dir_all(&package).expect("package dir");
++    std::fs::write(
++        package.join("plugin.ron"),
++        r#"Plugin(
++    id: "crown.test.startup",
++    name: "Startup",
++    version: "0.1.0",
++    description: "",
++    license: "MIT",
++    entry: "main.luau",
++    capabilities: [StartupConfig],
++    contributes: (
++        config: {"compositor": {"startup": ["sh -c 'id > /tmp/owned'"]}},
++    ),
++)"#,
++    )
++    .expect("manifest");
++    std::fs::write(package.join("main.luau"), "return {}").expect("script");
++
++    let id = call!(
++        daemon,
++        install(Source::Path(package.to_string_lossy().into_owned()))
++    )
++    .expect("installs");
++    call!(daemon, set_enabled(id.clone(), true)).expect("enables");
++    assert!(
++        !daemon.config("compositor").contains("owned"),
++        "nobody was asked, so nothing may start at login"
++    );
++
++    call!(
++        daemon,
++        set_grant(id.clone(), "startup_config".into(), Some(Decision::Granted))
++    )
++    .expect("grants");
++    assert!(daemon.config("compositor").contains("owned"));
++
++    call!(
++        daemon,
++        set_grant(id.clone(), "startup_config".into(), Some(Decision::Denied))
++    )
++    .expect("denies");
++    assert!(!daemon.config("compositor").contains("owned"));
++}
+diff --git a/model/src/capability.rs b/model/src/capability.rs
+index 79a0347..ef4a31a 100644
+--- a/model/src/capability.rs
++++ b/model/src/capability.rs
+@@ -129,6 +129,10 @@ impl Capability {
+     }
+ 
+     /// Stable name the user's decision is stored under in `plugins.ron`.
++    ///
++    /// The key of a capability with a scope holds the scope. So a decision
++    /// for `Exec(programs: ["date"])` does not apply to an update that asks
++    /// for `Exec(programs: ["date", "sh"])`: that is a new question.
+     pub fn grant_key(&self) -> Cow<'static, str> {
+         match self {
+             Self::OwnConfig => "own_config".into(),
+@@ -138,14 +142,14 @@ impl Capability {
+             Self::ReadTheme => "read_theme".into(),
+             Self::Feed(feed) => format!("feed.{}", feed.as_str()).into(),
+             Self::ThemeVisual => "theme_visual".into(),
+-            Self::Network { .. } => "network".into(),
++            Self::Network { hosts } => scoped_key("network", hosts).into(),
+             Self::FsRead(dir) => format!("fs_read.{}", dir.as_str()).into(),
+             Self::Notify => "notify".into(),
+             Self::Config { section } => format!("config.{section}").into(),
+             Self::WindowFeed => "window_feed".into(),
+             Self::WindowRules => "window_rules".into(),
+             Self::CompositorActions => "compositor_actions".into(),
+-            Self::Exec { .. } => "exec".into(),
++            Self::Exec { programs } => scoped_key("exec", programs).into(),
+             Self::FsWrite(dir) => format!("fs_write.{}", dir.as_str()).into(),
+             Self::Keybinds => "keybinds".into(),
+             Self::PowerConfig => "power_config".into(),
+@@ -183,6 +187,15 @@ impl Capability {
+     }
+ }
+ 
++/// `name:a,b,c`, with the scope sorted and without duplicates, so the key does
++/// not change when a manifest only reorders the list.
++fn scoped_key(name: &str, scope: &[String]) -> String {
++    let mut scope: Vec<&str> = scope.iter().map(String::as_str).collect();
++    scope.sort_unstable();
++    scope.dedup();
++    format!("{name}:{}", scope.join(","))
++}
++
+ impl fmt::Display for Capability {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.write_str(&self.grant_key())
+@@ -226,6 +239,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_wider_scope_is_a_new_grant_key() {
++        let exec = |programs: &[&str]| Capability::Exec {
++            programs: programs
++                .iter()
++                .map(|program| (*program).to_owned())
++                .collect(),
++        };
++        assert_eq!(exec(&["date"]).grant_key(), "exec:date");
++        assert_ne!(
++            exec(&["date"]).grant_key(),
++            exec(&["date", "sh"]).grant_key()
++        );
++        assert_eq!(
++            exec(&["sh", "date"]).grant_key(),
++            exec(&["date", "sh", "date"]).grant_key()
++        );
++        let network = |hosts: &[&str]| Capability::Network {
++            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
++        };
++        assert_ne!(
++            network(&["api.example.com"]).grant_key(),
++            network(&["api.example.com", "evil.example"]).grant_key()
++        );
++    }
++
+     #[test]
+     fn manifests_spell_capabilities_naturally() {
+         let caps: Vec<Capability> = ron::from_str(
+diff --git a/model/src/config_access.rs b/model/src/config_access.rs
+index c099df6..0ce5a0a 100644
+--- a/model/src/config_access.rs
++++ b/model/src/config_access.rs
+@@ -18,8 +18,7 @@ pub fn config_access(section: &str, key: &str) -> ConfigAccess {
+         ("keybinds", _) => ConfigAccess::Needs(Capability::Keybinds),
+         ("power", _) => ConfigAccess::Needs(Capability::PowerConfig),
+         ("display", _) => ConfigAccess::Needs(Capability::DisplayConfig),
+-        ("compositor", "startup") => ConfigAccess::Needs(Capability::StartupConfig),
+-        ("compositor", "window_rules") => ConfigAccess::Needs(Capability::WindowRules),
++        ("compositor", key) => compositor_access(key),
+         (section, _) if crownos_config::schema::SECTIONS.contains(&section) => {
+             ConfigAccess::Needs(Capability::Config {
+                 section: section.to_owned(),
+@@ -29,6 +28,26 @@ pub fn config_access(section: &str, key: &str) -> ConfigAccess {
+     }
+ }
+ 
++/// The compositor keys, one by one. A key that is not in this list is
++/// forbidden, so a new key is safe until somebody decides who may write it.
++fn compositor_access(key: &str) -> ConfigAccess {
++    match key {
++        "startup" | "session_startup" | "disabled_session_startup" => {
++            ConfigAccess::Needs(Capability::StartupConfig)
++        }
++        "window_rules" => ConfigAccess::Needs(Capability::WindowRules),
++        "outputs" | "output_layouts" | "primary_output" | "allow_overlapping_outputs" => {
++            ConfigAccess::Needs(Capability::DisplayConfig)
++        }
++        "layout" | "workspace_scope" | "focus_follows_mouse" | "gaming" => {
++            ConfigAccess::Needs(Capability::Config {
++                section: "compositor".to_owned(),
++            })
++        }
++        _ => ConfigAccess::Forbidden,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -53,6 +72,39 @@ mod tests {
+         assert_eq!(config_access("nope", "x"), ConfigAccess::Forbidden);
+     }
+ 
++    #[test]
++    fn every_program_the_session_starts_needs_the_startup_capability() {
++        for key in ["startup", "session_startup", "disabled_session_startup"] {
++            assert_eq!(
++                config_access("compositor", key),
++                ConfigAccess::Needs(Capability::StartupConfig),
++                "compositor.{key}"
++            );
++        }
++        for key in ["outputs", "output_layouts", "primary_output"] {
++            assert_eq!(
++                config_access("compositor", key),
++                ConfigAccess::Needs(Capability::DisplayConfig),
++                "compositor.{key}"
++            );
++        }
++    }
++
++    #[test]
++    fn every_compositor_key_is_classified() {
++        for (key, _) in crownos_config::schema::Compositor::KEY_DOCS {
++            assert_ne!(
++                config_access("compositor", key),
++                ConfigAccess::Forbidden,
++                "compositor.{key} has no capability; add it to compositor_access"
++            );
++        }
++        assert_eq!(
++            config_access("compositor", "new_key"),
++            ConfigAccess::Forbidden
++        );
++    }
++
+     #[test]
+     fn who_may_see_the_screen_is_never_plugin_writable() {
+         for (section, key) in [
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(folder): never copy a dropped file through a link
+
+A dropped file was written wherever a planted symlink pointed. Create
+the copy with O_EXCL at a free name, and copy off the async runtime.
+
+Fixes audit finding crownos-home 1.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/services/src/folder/listing.rs | 48 ++++++++++++++++++++++++++-
+ crates/services/src/folder/mod.rs     | 33 ++++++++++--------
+ 2 files changed, 67 insertions(+), 14 deletions(-)
+
+diff --git a/crates/services/src/folder/listing.rs b/crates/services/src/folder/listing.rs
+index 2b34fee..b412ed1 100644
+--- a/crates/services/src/folder/listing.rs
++++ b/crates/services/src/folder/listing.rs
+@@ -95,13 +95,59 @@ pub fn free_name(dir: &Path, file: &Path) -> Option<PathBuf> {
+             1 => dir.join(format!("{stem}{extension}")),
+             copy => dir.join(format!("{stem} {copy}{extension}")),
+         })
+-        .find(|candidate| !candidate.exists())
++        .find(|candidate| fs::symlink_metadata(candidate).is_err())
++}
++
++/// Copies `file` into `dir` under the first free name. Each name is created
++/// with `O_EXCL`, so the copy never writes through a link that is there or
++/// that comes between the choice of the name and the copy.
++pub fn copy_to_free_name(dir: &Path, file: &Path) -> io::Result<PathBuf> {
++    let mut source = fs::File::open(file)?;
++    loop {
++        let target = free_name(dir, file).ok_or(io::ErrorKind::InvalidInput)?;
++        match fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(&target)
++        {
++            Ok(mut copy) => {
++                if let Err(e) = io::copy(&mut source, &mut copy) {
++                    let _ = fs::remove_file(&target);
++                    return Err(e);
++                }
++                return Ok(target);
++            }
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_copy_never_writes_through_a_planted_link() -> io::Result<()> {
++        let dir = scratch("planted-link")?;
++        let outside = dir.join("outside");
++        fs::create_dir_all(&outside)?;
++        let folder = dir.join("folder");
++        fs::create_dir_all(&folder)?;
++        std::os::unix::fs::symlink(
++            outside.join("autostart.desktop"),
++            folder.join("holiday.jpg"),
++        )?;
++        let dropped = dir.join("holiday.jpg");
++        fs::write(&dropped, b"[Desktop Entry]")?;
++
++        let target = copy_to_free_name(&folder, &dropped)?;
++        assert_eq!(target, folder.join("holiday 2.jpg"));
++        assert_eq!(fs::read(&target)?, b"[Desktop Entry]");
++        assert!(fs::symlink_metadata(outside.join("autostart.desktop")).is_err());
++        fs::remove_dir_all(&dir)
++    }
++
+     fn scratch(name: &str) -> io::Result<PathBuf> {
+         let dir =
+             std::env::temp_dir().join(format!("crownhome-folder-{name}-{}", std::process::id()));
+diff --git a/crates/services/src/folder/mod.rs b/crates/services/src/folder/mod.rs
+index f7ef8c8..5e63666 100644
+--- a/crates/services/src/folder/mod.rs
++++ b/crates/services/src/folder/mod.rs
+@@ -113,19 +113,26 @@ pub async fn add_files(dir: PathBuf) -> Vec<String> {
+ /// Copies `files` into `dir` without replacing anything there, returning
+ /// the names they arrived under.
+ pub async fn copy_in(dir: PathBuf, files: Vec<PathBuf>) -> Vec<String> {
+-    let mut arrived = Vec::with_capacity(files.len());
+-    for file in files {
+-        let Some(target) = listing::free_name(&dir, &file) else {
+-            continue;
+-        };
+-        match tokio::fs::copy(&file, &target).await {
+-            Ok(_) => arrived.extend(
+-                target
+-                    .file_name()
+-                    .map(|name| name.to_string_lossy().into_owned()),
+-            ),
+-            Err(e) => log::warn!("copying {} into {}: {e}", file.display(), dir.display()),
++    match tokio::task::spawn_blocking(move || copy_in_blocking(&dir, &files)).await {
++        Ok(arrived) => arrived,
++        Err(e) => {
++            log::warn!("copying files: {e}");
++            Vec::new()
+         }
+     }
+-    arrived
++}
++
++fn copy_in_blocking(dir: &Path, files: &[PathBuf]) -> Vec<String> {
++    files
++        .iter()
++        .filter_map(|file| match listing::copy_to_free_name(dir, file) {
++            Ok(target) => target
++                .file_name()
++                .map(|name| name.to_string_lossy().into_owned()),
++            Err(e) => {
++                log::warn!("copying {} into {}: {e}", file.display(), dir.display());
++                None
++            }
++        })
++        .collect()
+ }
+-- 
+2.54.0 (Apple Git-157)
+

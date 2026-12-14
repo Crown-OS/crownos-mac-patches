@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: keep the notification bus name and check desktop-entry
+ names
+
+Another program could take org.freedesktop.Notifications from the
+daemon, and a desktop-entry hint with a path ran a planted command on
+click. Request the name without replacement and exit when it is lost.
+Accept only a plain file name as desktop-entry.
+
+Fixes audit findings crownotify F1 and F2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/dbus/freedesktop.rs     | 24 +++++++++++++++++
+ src/dbus/mod.rs             |  2 +-
+ src/launch/desktop_entry.rs | 51 +++++++++++++++++++++++++++++++++++--
+ src/main.rs                 | 21 ++++++++++++---
+ tests/freedesktop.rs        | 24 +++++++++++++++++
+ 5 files changed, 116 insertions(+), 6 deletions(-)
+
+diff --git a/src/dbus/freedesktop.rs b/src/dbus/freedesktop.rs
+index b142e69..a31abeb 100644
+--- a/src/dbus/freedesktop.rs
++++ b/src/dbus/freedesktop.rs
+@@ -37,6 +37,7 @@ use std::{
+ 
+ use anyhow::Context;
+ use chrono::Local;
++use smol::stream::StreamExt;
+ use zbus::{
+     Connection, connection, fdo, interface,
+     object_server::SignalEmitter,
+@@ -299,9 +300,15 @@ impl Notifications {
+ /// should answer. Claiming the name fails when another notification server is
+ /// already running, which is the correct outcome — two servers fighting over
+ /// the same notifications is worse than one refusing to start.
++///
++/// The name is requested without `AllowReplacement` and without
++/// `ReplaceExisting`. Otherwise any program of the user could take the name and
++/// read every notification on the system.
+ pub async fn serve(incoming: IncomingSender, ids: Arc<AtomicU32>) -> anyhow::Result<Connection> {
+     connection::Builder::session()
+         .context("connecting to the session bus")?
++        .allow_name_replacements(false)
++        .replace_existing_names(false)
+         .name(BUS_NAME)
+         .with_context(|| format!("requesting {BUS_NAME}"))?
+         .serve_at(OBJECT_PATH, Notifications::new(incoming, ids))
+@@ -311,6 +318,23 @@ pub async fn serve(incoming: IncomingSender, ids: Arc<AtomicU32>) -> anyhow::Res
+         .with_context(|| format!("claiming {BUS_NAME} on the session bus"))
+ }
+ 
++/// Returns when the bus takes [`BUS_NAME`] away from `connection`.
++///
++/// [`serve`] does not let another client replace the name, so this is a last
++/// guard: after the name is lost, notifications go to another program, and the
++/// daemon must not continue as if it still received them.
++pub async fn name_lost(connection: &Connection) -> anyhow::Result<()> {
++    let bus = zbus::fdo::DBusProxy::new(connection)
++        .await
++        .context("connecting to the bus daemon")?;
++    let mut lost = bus
++        .receive_name_lost_with_args(&[(0, BUS_NAME)])
++        .await
++        .context("watching for the loss of the notification bus name")?;
++    lost.next().await;
++    Ok(())
++}
++
+ /// Turns the UI thread's [`Outgoing`] stream into D-Bus signals until the
+ /// channel closes.
+ ///
+diff --git a/src/dbus/mod.rs b/src/dbus/mod.rs
+index 148bf16..e22cc8b 100644
+--- a/src/dbus/mod.rs
++++ b/src/dbus/mod.rs
+@@ -10,5 +10,5 @@
+ pub mod freedesktop;
+ 
+ pub use freedesktop::{
+-    BUS_NAME, Notifications, OBJECT_PATH, emit_activation_token, emit_signals, serve,
++    BUS_NAME, Notifications, OBJECT_PATH, emit_activation_token, emit_signals, name_lost, serve,
+ };
+diff --git a/src/launch/desktop_entry.rs b/src/launch/desktop_entry.rs
+index 593f3ae..010636e 100644
+--- a/src/launch/desktop_entry.rs
++++ b/src/launch/desktop_entry.rs
+@@ -23,8 +23,10 @@ impl DesktopEntry {
+     ///
+     /// `None` when no such file exists or it cannot be read — an app that has
+     /// been uninstalled since it notified is not an error, it is a no-op.
++    /// `None` also when `id` is not a valid desktop file id, because the id
++    /// comes from the sender of the notification.
+     pub fn find(id: &str) -> Option<Self> {
+-        let file = format!("{}.desktop", id.trim_end_matches(".desktop"));
++        let file = file_name(id)?;
+         let path = xdg::data_dirs("applications")
+             .into_iter()
+             .map(|dir| dir.join(&file))
+@@ -34,7 +36,9 @@ impl DesktopEntry {
+ 
+     /// Where `id` would be found, for diagnostics and tests.
+     pub fn search_paths(id: &str) -> Vec<PathBuf> {
+-        let file = format!("{}.desktop", id.trim_end_matches(".desktop"));
++        let Some(file) = file_name(id) else {
++            return Vec::new();
++        };
+         xdg::data_dirs("applications")
+             .into_iter()
+             .map(|dir| dir.join(&file))
+@@ -82,6 +86,23 @@ impl DesktopEntry {
+     }
+ }
+ 
++/// The file name of the desktop entry `id`, or `None` when `id` is not a valid
++/// desktop file id.
++///
++/// A valid id has only ASCII letters, digits, `.`, `_` and `-`, and does not
++/// start with a dot. So it cannot hold a `/`, cannot be absolute and cannot
++/// name a file outside the application directories.
++fn file_name(id: &str) -> Option<String> {
++    let id = id.trim_end_matches(".desktop");
++    let valid = !id.is_empty()
++        && id.len() <= 255
++        && !id.starts_with('.')
++        && id.chars().all(|character| {
++            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
++        });
++    valid.then(|| format!("{id}.desktop"))
++}
++
+ /// Removes the `%`-codes the spec defines, which expand to files and URLs the
+ /// daemon has none of.
+ ///
+@@ -145,6 +166,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn an_id_that_could_leave_the_application_directories_is_refused() {
++        assert_eq!(
++            file_name("org.gnome.Nautilus").as_deref(),
++            Some("org.gnome.Nautilus.desktop")
++        );
++        assert_eq!(
++            file_name("firefox.desktop").as_deref(),
++            Some("firefox.desktop")
++        );
++        for id in [
++            "../../../.var/app/evil/data/x",
++            "/tmp/x",
++            "sub/app",
++            ".hidden",
++            "..",
++            "",
++            "app\\x",
++            "app x",
++        ] {
++            assert_eq!(file_name(id), None, "{id:?} must be refused");
++            assert!(DesktopEntry::search_paths(id).is_empty());
++            assert_eq!(DesktopEntry::find(id), None);
++        }
++    }
++
+     #[test]
+     fn the_object_path_is_the_id_with_its_dots_turned_into_slashes() {
+         assert_eq!(
+diff --git a/src/main.rs b/src/main.rs
+index 9592ab2..94e7dc5 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -80,7 +80,22 @@ async fn session_bus(incoming: IncomingSender, ids: Arc<AtomicU32>, outgoing: Ou
+         }
+     };
+     log::info!("serving {}", dbus::BUS_NAME);
+-    if let Err(error) = dbus::emit_signals(&connection, outgoing).await {
+-        log::error!("the notification signal driver stopped: {error:#}");
+-    }
++    let signals = async {
++        if let Err(error) = dbus::emit_signals(&connection, outgoing).await {
++            log::error!("the notification signal driver stopped: {error:#}");
++        }
++    };
++    let name_lost = async {
++        match dbus::name_lost(&connection).await {
++            Ok(()) => log::error!(
++                "another program took {}; stopping the freedesktop interface",
++                dbus::BUS_NAME
++            ),
++            Err(error) => {
++                log::error!("cannot watch {}: {error:#}", dbus::BUS_NAME);
++                std::future::pending::<()>().await;
++            }
++        }
++    };
++    smol::future::race(signals, name_lost).await;
+ }
+diff --git a/tests/freedesktop.rs b/tests/freedesktop.rs
+index 8de3018..c3435b9 100644
+--- a/tests/freedesktop.rs
++++ b/tests/freedesktop.rs
+@@ -526,6 +526,30 @@ fn serve_claims_the_well_known_notification_name() {
+                 .expect("NameHasOwner failed"),
+             "{BUS_NAME} should be owned once serve returns"
+         );
++
++        let thief = Connection::session()
++            .await
++            .expect("session bus connection failed");
++        let reply = thief
++            .request_name_with_flags(
++                BUS_NAME,
++                zbus::fdo::RequestNameFlags::ReplaceExisting
++                    | zbus::fdo::RequestNameFlags::DoNotQueue,
++            )
++            .await;
++        assert!(
++            !matches!(reply, Ok(zbus::fdo::RequestNameReply::PrimaryOwner)),
++            "another client must not take {BUS_NAME}"
++        );
++        let owner = dbus
++            .get_name_owner(BUS_NAME.try_into().expect("a valid bus name"))
++            .await
++            .expect("GetNameOwner failed");
++        assert_eq!(
++            owner.as_str(),
++            served.unique_name().expect("a unique name").as_str(),
++            "{BUS_NAME} must stay with crownotify"
++        );
+         drop(served);
+     });
+ }
+-- 
+2.54.0 (Apple Git-157)
+

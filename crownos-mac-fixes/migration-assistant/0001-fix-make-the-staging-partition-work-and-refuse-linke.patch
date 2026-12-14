@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix: make the staging partition work and refuse linked
+ payload files
+
+partx refuses --show with --raw, so every staging partition failed
+after the system partition was already shrunk. Drop --show, and run
+partx, sfdisk and mkfs.fat before the shrink.
+
+The elevated process also followed links in the payload and took a
+payload from the working directory. Refuse payload files that are links
+or lead out of the payload, and search only beside the program.
+
+Fixes audit finding migration-assistant F1 and part of F3.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/app/src/execute.rs         |  3 ++
+ crates/payload/src/copy.rs        |  6 ++--
+ crates/payload/src/source.rs      | 51 ++++++++++++++++++++++++++-----
+ crates/platform-linux/src/host.rs | 42 +++++++++++++++++++++++--
+ crates/platform/src/lib.rs        |  6 ++++
+ 5 files changed, 94 insertions(+), 14 deletions(-)
+
+diff --git a/crates/app/src/execute.rs b/crates/app/src/execute.rs
+index f461f90..2cba3e2 100644
+--- a/crates/app/src/execute.rs
++++ b/crates/app/src/execute.rs
+@@ -38,6 +38,9 @@ fn run<P: Platform>(
+     report(Update::Log("checking the CrownOS files".to_owned()));
+     payload.verify()?;
+     let payload_size = payload.size()?;
++    if matches!(plan.staging.location, Location::Partition { .. }) {
++        P::check_staging_tools(&plan.disk)?;
++    }
+ 
+     report(Update::Stage(Stage::Shrinking));
+     report(Update::Log(format!(
+diff --git a/crates/payload/src/copy.rs b/crates/payload/src/copy.rs
+index 230b58c..7a24ca2 100644
+--- a/crates/payload/src/copy.rs
++++ b/crates/payload/src/copy.rs
+@@ -42,7 +42,8 @@ pub fn stage(
+     for file in PayloadFile::ALL {
+         let from = source.path(file);
+         let to = join_relative(destination, file.staged_path());
+-        copy_durably(&from, &to, |written| {
++        let reader = source.open(file)?;
++        copy_durably(reader, &to, |written| {
+             on_progress(Progress {
+                 copied: copied + written,
+                 total,
+@@ -67,9 +68,8 @@ pub fn write_oobe(destination: &Path, json: &str) -> Result<PathBuf> {
+ }
+ 
+ /// Copies and `fsync`s: the machine is about to be rebooted on purpose.
+-fn copy_durably(from: &Path, to: &Path, mut on_progress: impl FnMut(u64)) -> Result<()> {
++fn copy_durably(mut reader: File, to: &Path, mut on_progress: impl FnMut(u64)) -> Result<()> {
+     create_parent(to)?;
+-    let mut reader = File::open(from)?;
+     let mut writer = BufWriter::with_capacity(COPY_CHUNK_BYTES as usize, File::create(to)?);
+     let mut written = 0;
+     loop {
+diff --git a/crates/payload/src/source.rs b/crates/payload/src/source.rs
+index af6eb51..c9fac0a 100644
+--- a/crates/payload/src/source.rs
++++ b/crates/payload/src/source.rs
+@@ -82,9 +82,30 @@ impl Source {
+                 missing.iso_path(&source.kernel).display()
+             );
+         }
++        PayloadFile::ALL
++            .into_iter()
++            .try_for_each(|file| source.open(file).map(drop))?;
+         Ok(source)
+     }
+ 
++    /// Opens a payload file. It must be a plain file inside the payload folder: this process
++    /// runs as an administrator, so a link could make it copy a file the user cannot read.
++    pub fn open(&self, file: PayloadFile) -> Result<File> {
++        let path = self.path(file);
++        let linked = fs::symlink_metadata(&path)
++            .with_context(|| format!("could not read {}", path.display()))?
++            .file_type()
++            .is_symlink();
++        let root = fs::canonicalize(&self.root)?;
++        let inside = fs::canonicalize(&path)?.starts_with(&root);
++        ensure!(
++            !linked && inside,
++            "{} is a link out of the CrownOS payload",
++            path.display()
++        );
++        File::open(&path).with_context(|| format!("could not read {}", path.display()))
++    }
++
+     pub fn path(&self, file: PayloadFile) -> PathBuf {
+         self.root.join(file.iso_path(&self.kernel))
+     }
+@@ -117,8 +138,9 @@ impl Source {
+     fn verify_file(&self, file: PayloadFile) -> Result<()> {
+         let path = self.path(file);
+         let mut head = Vec::new();
+-        File::open(&path)
+-            .and_then(|opened| opened.take(MAGIC_LEN).read_to_end(&mut head))
++        self.open(file)?
++            .take(MAGIC_LEN)
++            .read_to_end(&mut head)
+             .with_context(|| format!("could not read {}", path.display()))?;
+         let (valid, problem) = match file {
+             PayloadFile::Kernel => (
+@@ -136,17 +158,14 @@ impl Source {
+     }
+ }
+ 
++/// Only folders beside the program. The working directory can be a shared folder such as
++/// `/tmp`, where another user could leave a payload.
+ fn default_candidates() -> Vec<PathBuf> {
+     let beside_executable = std::env::current_exe()
+         .ok()
+         .and_then(|exe| exe.parent().map(Path::to_path_buf))
+         .map(|dir| [dir.join("payload"), dir.join("crownos"), dir]);
+-    let in_working_dir = std::env::current_dir().ok().map(|dir| dir.join("payload"));
+-    beside_executable
+-        .into_iter()
+-        .flatten()
+-        .chain(in_working_dir)
+-        .collect()
++    beside_executable.into_iter().flatten().collect()
+ }
+ 
+ #[cfg(test)]
+@@ -198,6 +217,22 @@ mod tests {
+     use super::fixtures::*;
+     use super::*;
+ 
++    #[cfg(unix)]
++    #[test]
++    fn a_payload_file_that_links_out_of_the_payload_is_refused() -> Result<()> {
++        let tree = IsoTree::valid("source-linked");
++        let secret = tree.root.with_extension("secret");
++        fs::write(&secret, b"root only")?;
++        let initramfs = tree.root.join(PayloadFile::Initramfs.iso_path(KERNEL_NAME));
++        fs::remove_file(&initramfs)?;
++        std::os::unix::fs::symlink(&secret, &initramfs)?;
++
++        let refused = Source::from_path(&tree.root);
++        let _ = fs::remove_file(&secret);
++        assert!(refused.is_err_and(|error| format!("{error:#}").contains("link out")));
++        Ok(())
++    }
++
+     #[test]
+     fn a_valid_tree_is_discovered_and_measured() {
+         let tree = IsoTree::valid("source-valid");
+diff --git a/crates/platform-linux/src/host.rs b/crates/platform-linux/src/host.rs
+index 2b9482e..1ac3e31 100644
+--- a/crates/platform-linux/src/host.rs
++++ b/crates/platform-linux/src/host.rs
+@@ -216,6 +216,14 @@ impl Platform for Linux {
+         Mount::image(image)
+     }
+ 
++    fn check_staging_tools(disk: &Disk) -> Result<()> {
++        on_disk_entries(disk)?;
++        for tool in STAGING_TOOLS {
++            run_if_success(Command::new(tool).arg("--help"))?;
++        }
++        Ok(())
++    }
++
+     fn create_staging(disk: &Disk, offset: u64, size: u64) -> Result<(Partition, Mount)> {
+         let disk_device = device_path(&disk.id)?;
+         let sector = u64::from(disk.logical_sector_size);
+@@ -337,11 +345,14 @@ fn to_disk(device: &BlockDevice) -> Disk {
+     }
+ }
+ 
++/// `--raw` is an action of its own, so it cannot go with `--show`.
++const PARTX_ENTRIES: [&str; 4] = ["--raw", "--noheadings", "--output", "NR,UUID"];
++/// The programs `create_staging` runs besides `partx`.
++const STAGING_TOOLS: [&str; 2] = ["sfdisk", "mkfs.fat"];
++
+ fn on_disk_entries(disk: &Disk) -> Result<Vec<(u32, Option<Uuid>)>> {
+     let disk_device = device_path(&disk.id)?;
+-    let output = run(Command::new("partx")
+-        .args(["--show", "--raw", "--noheadings", "--output", "NR,UUID"])
+-        .arg(disk_device))?;
++    let output = run(Command::new("partx").args(PARTX_ENTRIES).arg(disk_device))?;
+     Ok(wire::partx_entries(&output))
+ }
+ 
+@@ -357,3 +368,28 @@ fn device_path(id: &DiskId) -> Result<&Path> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Runs the real `partx` command line on a scratch disk image with one partition.
++    #[test]
++    fn partx_lists_the_entries_of_a_disk() -> Result<()> {
++        let image =
++            std::env::temp_dir().join(format!("migration-partx-{}.img", std::process::id()));
++        std::fs::File::create(&image)?.set_len(4 * 1024 * 1024)?;
++        run_with_input(
++            Command::new("sfdisk").arg("--quiet").arg(&image),
++            "label: gpt\nstart=2048, size=2048\n",
++        )?;
++
++        let output = run(Command::new("partx").args(PARTX_ENTRIES).arg(&image));
++        let _ = std::fs::remove_file(&image);
++        let entries = wire::partx_entries(&output?);
++
++        assert_eq!(entries.len(), 1);
++        assert!(matches!(entries.first(), Some((1, Some(_)))));
++        Ok(())
++    }
++}
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 9a6baed..ac716d8 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -46,6 +46,12 @@ pub trait Platform {
+     fn mount_esp(esp: &Partition) -> Result<Self::Volume>;
+     /// Mounts a CrownOS `.iso` read-only so the payload can be read from it.
+     fn mount_image(image: &Path) -> Result<Self::Volume>;
++    /// Runs the tools that [`Platform::create_staging`] needs, without changing the disk. It is
++    /// called before the shrink, which cannot be undone, so a missing or broken tool stops the
++    /// run first.
++    fn check_staging_tools(_disk: &Disk) -> Result<()> {
++        Ok(())
++    }
+     /// Creates, formats (FAT32) and mounts a staging partition at exactly `offset`/`size`.
+     fn create_staging(disk: &Disk, offset: u64, size: u64) -> Result<(Partition, Self::Volume)>;
+     fn delete_partition(disk: &DiskId, number: u32) -> Result<()>;
+-- 
+2.54.0 (Apple Git-157)
+

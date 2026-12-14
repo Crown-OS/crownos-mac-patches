@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(integrations): trust screen-share state only from the
+ CrownOS portal
+
+Any program on the session bus could take the portal's name or answer
+for it and keep the screen-share indicator off, and an indicator stayed
+blank when the portal started after the bar. Read screen-share state
+only from the bus owner that runs /usr/lib/xdg-desktop-portal-crownos,
+show the state as degraded otherwise, and rank indicators by seat.
+
+Fixes audit findings crownbar 1 and 2.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ crates/integrations/src/live/board.rs         | 44 ++++++++--
+ .../src/live/bridge/screencast.rs             | 15 +++-
+ crates/integrations/src/screencast.rs         | 57 +++++++++++--
+ crates/integrations/src/util/bus_owner.rs     | 82 +++++++++++++++++++
+ crates/integrations/src/util/mod.rs           |  1 +
+ crates/widgets/src/screencast.rs              |  3 +-
+ 6 files changed, 185 insertions(+), 17 deletions(-)
+ create mode 100644 crates/integrations/src/util/bus_owner.rs
+
+diff --git a/crates/integrations/src/live/board.rs b/crates/integrations/src/live/board.rs
+index 6cc223e..89ecbeb 100644
+--- a/crates/integrations/src/live/board.rs
++++ b/crates/integrations/src/live/board.rs
+@@ -1,7 +1,7 @@
+ use std::sync::Arc;
+ 
+ use crate::live::{
+-    activity::{Activity, ActivityKey},
++    activity::{Activity, ActivityKey, Origin, Urgency},
+     island::{Presentation, derive},
+ };
+ 
+@@ -10,6 +10,14 @@ pub const MAX_CHIPS: usize = 4;
+ /// How many chips stay compact when more are seated; the rest go minimal.
+ const COMPACT_CHIPS: usize = 2;
+ 
++/// How strongly an activity holds a chip. The microphone, the camera and a
++/// screen share come first: any program can push a chip at the top urgency,
++/// so urgency alone cannot keep them in view.
++fn seat_rank(activity: &Activity) -> (bool, Urgency) {
++    let privacy = matches!(activity.key.origin, Origin::Capture | Origin::Screencast);
++    (privacy, activity.urgency)
++}
++
+ /// Every live activity, and which of them hold a chip.
+ ///
+ /// Seating is sticky: an activity keeps its chip until it retires, so chips
+@@ -75,7 +83,9 @@ impl Board {
+             return Presentation::Compact;
+         }
+         let mut ranked = seated;
+-        ranked.sort_by_key(|(_, held)| (std::cmp::Reverse(held.urgency), self.position(&held.key)));
++        ranked.sort_by_key(|(_, held)| {
++            (std::cmp::Reverse(seat_rank(held)), self.position(&held.key))
++        });
+         match ranked
+             .iter()
+             .take(COMPACT_CHIPS)
+@@ -121,7 +131,7 @@ impl Board {
+             }
+             None => true,
+         });
+-        waiting.sort_by_key(|held| std::cmp::Reverse(held.urgency));
++        waiting.sort_by_key(|held| std::cmp::Reverse(seat_rank(held)));
+ 
+         for arrival in waiting {
+             let weakest = self
+@@ -131,13 +141,13 @@ impl Board {
+                 .filter_map(|(index, chip)| Some((index, chip.as_ref()?)))
+                 .min_by_key(|(_, seated)| {
+                     (
+-                        seated.urgency,
++                        seat_rank(seated),
+                         std::cmp::Reverse(self.position(&seated.key)),
+                     )
+                 })
+-                .map(|(index, seated)| (index, seated.urgency));
+-            if let Some((index, urgency)) = weakest
+-                && arrival.urgency > urgency
++                .map(|(index, seated)| (index, seat_rank(seated)));
++            if let Some((index, rank)) = weakest
++                && seat_rank(&arrival) > rank
+             {
+                 self.chips[index] = Some(arrival);
+             }
+@@ -166,6 +176,26 @@ mod tests {
+             .collect()
+     }
+ 
++    #[test]
++    fn a_capture_or_a_screen_share_takes_a_chip_from_any_card() {
++        let mut board = Board::default();
++        for id in ["decoy-0", "decoy-1", "decoy-2", "decoy-3"] {
++            board.show(activity(id, Urgency::Attention));
++        }
++        board.seat();
++        for (origin, id) in [(Origin::Capture, "mic"), (Origin::Screencast, "share")] {
++            let key = ActivityKey {
++                origin,
++                id: Arc::from(id),
++            };
++            board.show(Activity::new(key, Glyph::Screen, id).urgency(Urgency::Attention));
++        }
++        board.seat();
++        let seated = seated(&board);
++        assert!(seated.contains(&Some("mic")), "{seated:?}");
++        assert!(seated.contains(&Some("share")), "{seated:?}");
++    }
++
+     #[test]
+     fn a_chip_keeps_its_place_when_one_before_it_retires() {
+         let mut board = Board::default();
+diff --git a/crates/integrations/src/live/bridge/screencast.rs b/crates/integrations/src/live/bridge/screencast.rs
+index 8c55c8d..6c4d8e1 100644
+--- a/crates/integrations/src/live/bridge/screencast.rs
++++ b/crates/integrations/src/live/bridge/screencast.rs
+@@ -1,4 +1,4 @@
+-use std::{convert::Infallible, time::Instant};
++use std::{convert::Infallible, sync::Arc, time::Instant};
+ 
+ use crate::{
+     live::{
+@@ -7,6 +7,7 @@ use crate::{
+         island::recording,
+     },
+     screencast::{ScreencastCommand, ScreencastState},
++    status::Availability,
+ };
+ 
+ /// Every app watching the screen, with how long it has been.
+@@ -21,6 +22,18 @@ impl Bridge for ScreencastBridge {
+     const ORIGIN: Origin = Origin::Screencast;
+ 
+     fn activities(&mut self, state: &ScreencastState, feed: &Feed<Infallible>) -> Vec<Activity> {
++        if let Availability::Degraded(reason) = &state.availability {
++            return vec![
++                Activity::new(feed.key("unknown"), Glyph::Screen, "Screen Sharing")
++                    .headline("Unknown")
++                    .caption(Caption::Text(Arc::from(
++                        "The bar cannot tell what is shared",
++                    )))
++                    .accent(Accent::Red)
++                    .urgency(Urgency::Attention)
++                    .detail("Why", Arc::clone(reason)),
++            ];
++        }
+         let ids: Vec<u64> = state.casts.iter().map(|cast| cast.id).collect();
+         let since = self.seen.track(&ids, Instant::now());
+         state
+diff --git a/crates/integrations/src/screencast.rs b/crates/integrations/src/screencast.rs
+index 8fd7bbd..fc3ca47 100644
+--- a/crates/integrations/src/screencast.rs
++++ b/crates/integrations/src/screencast.rs
+@@ -4,17 +4,25 @@
+ //! lists them on `org.crownos.ScreenCast1` and pushes `PropertiesChanged` when
+ //! one starts, switches or ends. A portal that is not running simply means
+ //! nothing is being shared.
++//!
++//! Any program could own the name, so the bar believes it only when its owner
++//! is the portal. When the bar cannot tell what is shared, it says so
++//! ([`Availability::Degraded`]) instead of showing nothing.
+ 
+ use std::sync::Arc;
+ 
+ use futures_util::StreamExt;
+-use zbus::{Connection, proxy};
++use zbus::{Connection, proxy, proxy::CacheProperties};
+ 
+ use crate::{
+     bus::{Backend, Publisher},
+     status::Availability,
++    util::bus_owner::{self, Owner},
+ };
+ 
++const SERVICE: &str = "org.crownos.ScreenCast";
++const PORTAL_EXECUTABLE: &str = "/usr/lib/xdg-desktop-portal-crownos";
++
+ #[proxy(
+     interface = "org.crownos.ScreenCast1",
+     default_service = "org.crownos.ScreenCast",
+@@ -113,7 +121,13 @@ pub async fn run(backend: Backend<ScreencastState, ScreencastCommand>) {
+         Ok(bus) => bus,
+         Err(e) => return unavailable(e.to_string()),
+     };
+-    let proxy = match ScreenCastProxy::new(&bus).await {
++    // Not cached: a cache filled while the portal was not running stays
++    // empty after the portal starts.
++    let proxy = match ScreenCastProxy::builder(&bus)
++        .cache_properties(CacheProperties::No)
++        .build()
++        .await
++    {
+         Ok(proxy) => proxy,
+         Err(e) => return unavailable(e.to_string()),
+     };
+@@ -124,7 +138,7 @@ pub async fn run(backend: Backend<ScreencastState, ScreencastCommand>) {
+     };
+ 
+     loop {
+-        publish_casts(&proxy, &publish).await;
++        publish_casts(&bus, &proxy, &publish).await;
+         tokio::select! {
+             command = commands.recv() => match command {
+                 Some(command) => apply(&proxy, &publish, command).await,
+@@ -137,11 +151,38 @@ pub async fn run(backend: Backend<ScreencastState, ScreencastCommand>) {
+ }
+ 
+ /// No portal on the bus is not an error: it only means nothing is shared.
+-async fn publish_casts(proxy: &ScreenCastProxy<'_>, publish: &Publisher<ScreencastState>) {
+-    let casts: Vec<Cast> = proxy
+-        .casts()
+-        .await
+-        .unwrap_or_default()
++async fn publish_casts(
++    bus: &Connection,
++    proxy: &ScreenCastProxy<'_>,
++    publish: &Publisher<ScreencastState>,
++) {
++    let listed = match bus_owner::owner(bus, SERVICE).await {
++        Owner::Nobody => Ok(Vec::new()),
++        Owner::Program(executable) if executable.as_os_str() == PORTAL_EXECUTABLE => proxy
++            .casts()
++            .await
++            .map_err(|error| format!("the portal did not answer: {error}")),
++        Owner::Program(executable) => Err(format!(
++            "{SERVICE} is owned by {}, not by the portal",
++            executable.display()
++        )),
++        Owner::Unknown => Err(format!("the owner of {SERVICE} is unknown")),
++    };
++    let listed = match listed {
++        Ok(listed) => listed,
++        Err(reason) => {
++            log::warn!("cannot tell what is shared: {reason}");
++            publish.edit(|state| {
++                let degraded = Availability::Degraded(Arc::from(reason.as_str()));
++                let changed = !state.casts.is_empty() || state.availability != degraded;
++                state.casts.clear();
++                state.availability = degraded;
++                changed
++            });
++            return;
++        }
++    };
++    let casts: Vec<Cast> = listed
+         .into_iter()
+         .filter_map(|(id, app, kind, source, label)| {
+             Some(Cast {
+diff --git a/crates/integrations/src/util/bus_owner.rs b/crates/integrations/src/util/bus_owner.rs
+new file mode 100644
+index 0000000..2622a34
+--- /dev/null
++++ b/crates/integrations/src/util/bus_owner.rs
+@@ -0,0 +1,82 @@
++//! Which program owns a well-known name on the session bus.
++//!
++//! Any program of the user can own a name that is free. So before the bar
++//! believes what a name says, it checks the executable of its owner. The
++//! owner is pinned with the pidfd the bus gives (`ProcessFD`), so a process id
++//! that is used again by another process is not read by mistake.
++
++use std::os::fd::AsRawFd;
++use std::path::PathBuf;
++
++use zbus::Connection;
++use zbus::names::BusName;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum Owner {
++    /// Nobody owns the name.
++    Nobody,
++    /// The executable of the owner.
++    Program(PathBuf),
++    /// The name has an owner, but the bus does not say which program it is.
++    Unknown,
++}
++
++pub async fn owner(connection: &Connection, name: &str) -> Owner {
++    let Ok(name) = BusName::try_from(name) else {
++        return Owner::Unknown;
++    };
++    let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
++        return Owner::Unknown;
++    };
++    match bus.name_has_owner(name.clone()).await {
++        Ok(false) => return Owner::Nobody,
++        Ok(true) => {}
++        Err(_) => return Owner::Unknown,
++    }
++    let Ok(credentials) = bus.get_connection_credentials(name).await else {
++        return Owner::Unknown;
++    };
++    let Some(pidfd) = credentials.process_fd().map(AsRawFd::as_raw_fd) else {
++        return Owner::Unknown;
++    };
++    let Some(pid) = pid_of(pidfd) else {
++        return Owner::Unknown;
++    };
++    let Ok(executable) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
++        return Owner::Unknown;
++    };
++    match pid_of(pidfd) == Some(pid) {
++        true => Owner::Program(executable),
++        false => Owner::Unknown,
++    }
++}
++
++/// The process id behind `pidfd`, or `None` when the process is gone.
++fn pid_of(pidfd: i32) -> Option<u32> {
++    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{pidfd}")).ok()?;
++    info.lines()
++        .find_map(|line| line.strip_prefix("Pid:"))
++        .and_then(|pid| pid.trim().parse::<i64>().ok())
++        .and_then(|pid| u32::try_from(pid).ok())
++        .filter(|pid| *pid > 0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn the_owner_of_a_name_is_its_executable() -> zbus::Result<()> {
++        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
++            eprintln!("skipping: there is no session bus");
++            return Ok(());
++        }
++        let connection = Connection::session().await?;
++        let name = "org.crownos.CrownbarOwnerTest";
++        assert_eq!(owner(&connection, name).await, Owner::Nobody);
++        connection.request_name(name).await?;
++        let expected = std::env::current_exe().map_or(Owner::Unknown, Owner::Program);
++        assert_eq!(owner(&connection, name).await, expected);
++        Ok(())
++    }
++}
+diff --git a/crates/integrations/src/util/mod.rs b/crates/integrations/src/util/mod.rs
+index a797d51..e295c1b 100644
+--- a/crates/integrations/src/util/mod.rs
++++ b/crates/integrations/src/util/mod.rs
+@@ -1,4 +1,5 @@
+ pub mod app_icon;
++pub mod bus_owner;
+ pub mod cmd;
+ pub mod deadline;
+ pub mod epoch;
+diff --git a/crates/widgets/src/screencast.rs b/crates/widgets/src/screencast.rs
+index 65c09ed..987a055 100644
+--- a/crates/widgets/src/screencast.rs
++++ b/crates/widgets/src/screencast.rs
+@@ -14,7 +14,7 @@ use crate::{
+     popup::{Header, Item, PanelBuilder, Row},
+ };
+ use crownbar_integrations::{
+-    Services,
++    Availability, Services,
+     screencast::{Cast, ScreencastCommand, ScreencastState, SourceKind},
+ };
+ 
+@@ -59,6 +59,7 @@ impl BarWidget for ScreencastWidget {
+ 
+     fn visible(&self) -> bool {
+         !self.screencast.casts.is_empty()
++            || matches!(self.screencast.availability, Availability::Degraded(_))
+     }
+ 
+     fn icon(&self) -> Icon {
+-- 
+2.54.0 (Apple Git-157)
+

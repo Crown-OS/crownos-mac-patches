@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(catalog): validate the downloaded index and refuse
+ redirects
+
+Run the catalogue checks on a downloaded or cached index. Fetch only
+over HTTPS and refuse redirects, which could send the request to
+another host or to plain HTTP.
+
+Fixes part of audit finding crownos-appstore 2. The index is still not
+signed.
+
+Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
+---
+ src/catalog/sync.rs | 57 ++++++++++++++++++++++++++++++++++++++++++---
+ src/util/http.rs    |  4 ++++
+ 2 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/src/catalog/sync.rs b/src/catalog/sync.rs
+index 3d572be..86fb18b 100644
+--- a/src/catalog/sync.rs
++++ b/src/catalog/sync.rs
+@@ -1,4 +1,4 @@
+-use crownos_apps_database::{CatalogError, INDEX_FILE, Index};
++use crownos_apps_database::{CatalogError, INDEX_FILE, Index, validate};
+ use thiserror::Error;
+ 
+ use super::mirrors;
+@@ -19,7 +19,14 @@ pub enum SyncError {
+ 
+ /// The index downloaded last time, if it is still readable.
+ pub fn load_cached() -> Option<Index> {
+-    Index::decode(&cache::read(INDEX_FILE)?).ok()
++    checked(&cache::read(INDEX_FILE)?).ok()
++}
++
++/// The index in `bytes`, if it decodes and passes the same checks as the catalogue build.
++fn checked(bytes: &[u8]) -> Result<Index, CatalogError> {
++    let index = Index::decode(bytes)?;
++    validate(&index.apps)?;
++    Ok(index)
+ }
+ 
+ /// Downloads the index from the first mirror that answers. `None` means the
+@@ -41,9 +48,53 @@ fn download(url: &str, etag: Option<&str>) -> Result<Option<Index>, SyncError> {
+     let Fetched::Body { bytes, etag } = fetch(url, etag)? else {
+         return Ok(None);
+     };
+-    let index = Index::decode(&bytes)?;
++    let index = checked(&bytes)?;
+     if cache::write(INDEX_FILE, &bytes).is_ok() {
+         let _ = cache::write(ETAG_FILE, etag.unwrap_or_default().as_bytes());
+     }
+     Ok(Some(index))
+ }
++
++#[cfg(test)]
++mod tests {
++    use crownos_apps_database::{App, Category, PackageName, Source, SourceKind, ThemeColor};
++
++    use super::*;
++
++    fn app(sources: Vec<Source>) -> Result<App, CatalogError> {
++        Ok(App {
++            id: "firefox".to_owned().try_into()?,
++            name: "Firefox".into(),
++            summary: "Web browser".into(),
++            description: "Fast.".into(),
++            category: Category::Internet,
++            theme_color: ThemeColor(0xff7139),
++            icon: None,
++            homepage: None,
++            license: None,
++            keywords: Vec::new(),
++            sources,
++        })
++    }
++
++    #[test]
++    fn a_downloaded_index_gets_the_checks_of_the_catalogue_build() -> Result<(), CatalogError> {
++        let pacman = Source {
++            kind: SourceKind::Pacman,
++            package: PackageName::try_from("firefox")?,
++            classic: false,
++        };
++        let good = Index::new(vec![app(vec![pacman.clone()])?]).encode()?;
++        assert!(checked(&good).is_ok());
++
++        let duplicate = Index::new(vec![app(vec![pacman.clone()])?, app(vec![pacman])?]);
++        assert!(matches!(
++            checked(&duplicate.encode()?),
++            Err(CatalogError::DuplicateApp(_))
++        ));
++
++        let no_source = Index::new(vec![app(Vec::new())?]).encode()?;
++        assert!(checked(&no_source).is_err());
++        Ok(())
++    }
++}
+diff --git a/src/util/http.rs b/src/util/http.rs
+index 6921ff8..03a5789 100644
+--- a/src/util/http.rs
++++ b/src/util/http.rs
+@@ -7,8 +7,12 @@ const TIMEOUT: Duration = Duration::from_secs(20);
+ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+ const NOT_MODIFIED: u16 = 304;
+ 
++/// Only the catalogue mirrors are fetched, and they answer directly. A redirect could send the
++/// request to another host or to plain HTTP, so it is an error.
+ static AGENT: LazyLock<Agent> = LazyLock::new(|| {
+     Agent::config_builder()
++        .https_only(true)
++        .max_redirects(0)
+         .http_status_as_error(false)
+         .timeout_global(Some(TIMEOUT))
+         .user_agent(concat!("crownos-appstore/", env!("CARGO_PKG_VERSION")))
+-- 
+2.54.0 (Apple Git-157)
+
