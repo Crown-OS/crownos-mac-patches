@@ -7,6 +7,7 @@ Mac package build checks out this repository and applies the patches before buil
 |---|---|
 | [`crownos-mac-fixes/`](crownos-mac-fixes) | Workspace patches for the Crown compositor, CrownConnect file sharing and the security audit fixes |
 | [`reference/`](reference) | Unmerged personal-fork changes preserved for review; these are not applied to builds |
+| [`crownos-mac-fixes/extra-components.list`](crownos-mac-fixes/extra-components.list) | Repositories added to the workspace before patching, so they are built too ([crownos-phone-control](https://github.com/Crown-OS/crownos-phone-control)) |
 | [CrownOS iOS file sharing](https://github.com/Crown-OS/crownos-ios-fileshare) | CrownLink iPhone app, FFSPKit, protocol spec and interop checks |
 
 The patches cover:

@@ -1,0 +1,4 @@
+# Components added to the CrownOS workspace before the patches are applied.
+# NAME URL BRANCH; the folder name is NAME. Remove a line when the component
+# becomes a submodule of Crown-OS/crownos.
+crownos-phone-control https://github.com/Crown-OS/crownos-phone-control.git main

@@ -12,6 +12,19 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 ws=${1:?usage: apply.sh WORKSPACE}
 
+# Extra components: repositories that are not submodules of the workspace yet.
+# Each line of extra-components.list is "NAME URL BRANCH". The repository is
+# cloned to WORKSPACE/NAME, so the Mac packages build compiles and packages it
+# like any other component (with its packaging/PKGBUILD when it has one).
+grep -vE '^[[:space:]]*(#|$)' "$here/extra-components.list" | while read -r name url branch; do
+    if [ -e "$ws/$name" ]; then
+        echo "extra component $name is already in $ws; keeping it"
+        continue
+    fi
+    git clone --quiet --depth 1 --branch "$branch" "$url" "$ws/$name"
+    echo "added $name from $url $branch at $(git -C "$ws/$name" rev-parse --short HEAD)"
+done
+
 for dir in "$here"/*/; do
     name=$(basename "$dir")
     set -- "$dir"*.patch

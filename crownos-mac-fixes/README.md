@@ -14,6 +14,15 @@ commits the CrownOS workspace's `main` points to:
 | `ffsp-protocol/` | Ask before trusting a new device, and write nothing before Accept | [Crown-OS/ffsp-protocol#2](https://github.com/Crown-OS/ffsp-protocol/pull/2) |
 | `fileshare-linux/` | Ask before linking a new phone or taking a file; tighten Bluetooth pairing (also adds the `usbnet` iPhone USB tether medium). 0002–0003: announce on mDNS (`_crowncrate._tcp`, with a `pair=1` record) so CrownLink lists the computer under "On this network" | [Crown-OS/fileshare-linux#2](https://github.com/Crown-OS/fileshare-linux/pull/2); mDNS: none yet |
 
+### Extra components
+
+`apply.sh` first clones each repository in [`extra-components.list`](extra-components.list) into
+the workspace, so the Mac packages build compiles and packages it like a submodule:
+
+| Component | Package |
+|---|---|
+| [`crownos-phone-control`](https://github.com/Crown-OS/crownos-phone-control) (`main`) | `crownos-phone-control`: `iphone-control`, control of an iPhone or iPad (iOS 27 and later) from AI agents over USB or Wi-Fi, with its systemd user service. Built with its own `packaging/PKGBUILD`. The developer disk image is not included: users take it from their own Xcode, and must verify the Xcode license (EULA) for their use |
+
 ### Security audit fixes (High findings)
 
 One patch per component, against the workspace pin of that component. None of these is upstream
