@@ -1,0 +1,144 @@
+From 69603019eefe7fc1339a7b156f31147a0941c881 Mon Sep 17 00:00:00 2001
+From: aarav50 <83670811+aarav50@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 19:26:39 +0530
+Subject: [PATCH] fix(compositor): send no visibility before a toplevel's first
+ frame
+
+Since 9016d64 (#23) a toplevel joins the layout only with a commit that
+attaches a buffer. Until then window_visibility() finds no tile and
+crownos_surface_visibility_v1 reported it hidden. crownui pauses
+rendering while hidden, so its apps never drew the first frame that
+would map them: every crownui window stayed invisible, with 1x1
+swapchain buffers and no wl_surface.attach.
+
+Shell::surface_visibility now returns None for a toplevel waiting in
+the unmapped list, checked before the lock, and the protocol state sends
+nothing to an observer that was never told anything. An observer that
+was told before (a window hidden with a null buffer) still hears hidden,
+so #23 keeps working.
+
+Tested nested (CROWN_BACKEND=winit): crownsettings got state(2) and drew
+nothing with the old compositor, state(0) and 43 frames with this one.
+nested_hidden_toplevel passes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ compositor/src/shell/visibility.rs            | 16 ++++--
+ .../src/crownos_surface_visibility/mod.rs     | 54 +++++++++++++++++--
+ 2 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/compositor/src/shell/visibility.rs b/compositor/src/shell/visibility.rs
+index 6a8c236..63c58c8 100644
+--- a/compositor/src/shell/visibility.rs
++++ b/compositor/src/shell/visibility.rs
+@@ -30,15 +30,21 @@ fn suspension_change(suspended: bool, visibility: Visibility) -> Option<bool> {
+ 
+ impl Shell {
+     /// `root` is a toplevel's or a layer surface's root; anything else is
+-    /// hidden.
+-    pub fn surface_visibility(&self, root: &WlSurface) -> Visibility {
++    /// hidden. `None` for a toplevel that waits for a buffer to be mapped:
++    /// telling it `hidden` makes a client that pauses while hidden never draw
++    /// the frame that would map it. Checked before the lock, so a window
++    /// opened behind the lock screen still draws once it is unlocked.
++    pub fn surface_visibility(&self, root: &WlSurface) -> Option<Visibility> {
++        if self.pending_unmapped(root) {
++            return None;
++        }
+         if self.is_locked() {
+-            return Visibility::HIDDEN;
++            return Some(Visibility::HIDDEN);
+         }
+-        match self.window_id(root) {
++        Some(match self.window_id(root) {
+             Some(id) => self.window_visibility(id),
+             None => self.layer_visibility(root),
+-        }
++        })
+     }
+ 
+     /// Tells every window that went out of sight or came back into it, with
+diff --git a/protocols/src/crownos_surface_visibility/mod.rs b/protocols/src/crownos_surface_visibility/mod.rs
+index 3c91b1d..fc3c26f 100644
+--- a/protocols/src/crownos_surface_visibility/mod.rs
++++ b/protocols/src/crownos_surface_visibility/mod.rs
+@@ -33,8 +33,24 @@ struct Observer {
+     reported: Option<Visibility>,
+ }
+ 
++/// What an observer has to be told now, given what it was last told and what
++/// the compositor reports. `None` from the compositor means the surface has
++/// not been shown yet: an observer that was never told anything stays
++/// untold, so a client never hears `hidden` for a window still waiting for
++/// its first frame, and one told before hears `hidden`.
++fn due(reported: Option<Visibility>, current: Option<Visibility>) -> Option<Visibility> {
++    match (reported, current) {
++        (_, Some(current)) => Some(current),
++        (None, None) => None,
++        (Some(_), None) => Some(Visibility::HIDDEN),
++    }
++}
++
+ impl Observer {
+-    fn report(&mut self, current: Visibility) {
++    fn report(&mut self, current: Option<Visibility>) {
++        let Some(current) = due(self.reported, current) else {
++            return;
++        };
+         let Some(changes) = current.changes_since(self.reported) else {
+             return;
+         };
+@@ -69,13 +85,16 @@ impl SurfaceVisibilityState {
+     }
+ 
+     /// Sends every observer whatever changed. A surface that is gone is
+-    /// reported hidden once and then left alone.
+-    pub fn refresh(&mut self, mut visibility_of: impl FnMut(&WlSurface) -> Visibility) {
++    /// reported hidden once and then left alone. `visibility_of` returns
++    /// `None` for a surface that has not been shown yet; its observer hears
++    /// nothing until it is, because a client that stops drawing while hidden
++    /// would otherwise never draw the first frame that shows it.
++    pub fn refresh(&mut self, mut visibility_of: impl FnMut(&WlSurface) -> Option<Visibility>) {
+         for observer in &mut self.observers {
+             let current = if observer.surface.is_alive() {
+                 visibility_of(&observer.surface)
+             } else {
+-                Visibility::HIDDEN
++                Some(Visibility::HIDDEN)
+             };
+             observer.report(current);
+         }
+@@ -94,3 +113,30 @@ impl SurfaceVisibilityState {
+             .retain(|observer| observer.resource != *resource);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{Visibility, due};
++
++    #[test]
++    fn a_surface_not_shown_yet_is_not_reported() {
++        assert_eq!(due(None, None), None);
++    }
++
++    #[test]
++    fn a_surface_shown_then_unmapped_is_reported_hidden() {
++        assert_eq!(
++            due(Some(Visibility::VISIBLE), None),
++            Some(Visibility::HIDDEN)
++        );
++    }
++
++    #[test]
++    fn a_shown_surface_is_reported_as_it_is() {
++        assert_eq!(due(None, Some(Visibility::VISIBLE)), Some(Visibility::VISIBLE));
++        assert_eq!(
++            due(Some(Visibility::VISIBLE), Some(Visibility::HIDDEN)),
++            Some(Visibility::HIDDEN)
++        );
++    }
++}
+-- 
+2.56.1
+
