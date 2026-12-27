@@ -1,4 +1,4 @@
-From 835d62e50a39dab02f3ce739de14b44a70500268 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: v <vx@MacBook-Air-6.local>
 Date: Wed, 9 Dec 2026 20:21:16 +0530
 Subject: [PATCH] fix(compositor): render on the GPU when the display
@@ -19,55 +19,40 @@ Ported from the M5 MacBook Air bring-up, where scanning out on apple-drm
 and rendering on the GPU's render node got the desktop running; before
 it, the first commit failed with EACCES and the desktop never came up.
 ---
- compositor/src/backend/kms/mod.rs         | 13 +++-
- compositor/src/backend/kms/primary_gpu.rs | 91 +++++++++++++++++++++++
- 2 files changed, 101 insertions(+), 3 deletions(-)
+ compositor/src/backend/kms/mod.rs |  6 +-
+ crates/gpu/src/primary_gpu.rs     | 91 +++++++++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+), 1 deletion(-)
 
 diff --git a/compositor/src/backend/kms/mod.rs b/compositor/src/backend/kms/mod.rs
-index c1502db..6d8888b 100644
+index b805d2e..3c68943 100644
 --- a/compositor/src/backend/kms/mod.rs
 +++ b/compositor/src/backend/kms/mod.rs
-@@ -197,7 +197,7 @@ pub fn init(state: &mut State) -> anyhow::Result<()> {
+@@ -202,7 +202,7 @@ pub fn init(state: &mut State) -> anyhow::Result<()> {
          })?;
      let primary_node = DrmNode::from_path(&primary_path)
          .with_context(|| format!("not a DRM node: {}", primary_path.display()))?;
 -    let primary_render_node = render_node_for(primary_node);
 +    let primary_render_node = primary_gpu::render_node(primary_node, &seat_name);
-     tracing::info!(node = %primary_node, render = %primary_render_node, ?api, "primary GPU selected");
+     tracing::info!(node = %primary_node, render = %primary_render_node, ?api, "initial primary GPU candidate");
  
      state.backend = BackendState::Kms(Box::new(KmsState {
-@@ -385,7 +385,10 @@ fn replace_primary_that_failed_to_open(state: &mut State) -> Result<(), KmsError
-     };
-     tracing::warn!(failed = %kms.primary_node, %node, "the chosen GPU did not open; compositing on another one");
-     kms.primary_node = node;
--    kms.primary_render_node = render_node_for(node);
-+    kms.primary_render_node = primary_gpu::render_node(node, &kms.session.seat());
-+    if let Some(device) = kms.devices.get_mut(&node) {
-+        device.render_node = kms.primary_render_node;
-+    }
-     renderer::attach_renderer(state, node)?;
-     if let Some(kms) = state.backend.kms() {
-         let driver = kms
-@@ -463,8 +466,12 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Kms
- 
-     // Only the primary GPU gets its renderer now: it composites every
-     // output. Another GPU gets one when a head on it lights up.
--    let render_node = render_node_for(node);
-     let is_primary = node == kms.primary_node;
-+    let render_node = if is_primary {
-+        kms.primary_render_node
-+    } else {
-+        render_node_for(node)
-+    };
-     let (gbm, renderer_state) = if is_primary {
-         let gbm = renderer::create_renderer(&mut kms.gpu_manager, fd, node, render_node)?;
-         compile_effect_shaders(kms, render_node, &driver);
-diff --git a/compositor/src/backend/kms/primary_gpu.rs b/compositor/src/backend/kms/primary_gpu.rs
-index 135207d..41d6ed5 100644
---- a/compositor/src/backend/kms/primary_gpu.rs
-+++ b/compositor/src/backend/kms/primary_gpu.rs
-@@ -55,6 +55,68 @@ pub fn primary_gpu(seat: &str) -> io::Result<Option<PathBuf>> {
-     Ok(choose(&candidates).map(|candidate| candidate.path.clone()))
+@@ -400,6 +400,10 @@ fn select_primary(state: &mut State) -> Result<(), KmsError> {
+         nodes.retain(|node| supports_syncobj_eventfd(kms.devices[node].drm.device_fd()));
+     }
+     for node in nodes {
++        // Each candidate needs its render device before the EGL probe.
++        if let Some(device) = state.backend.kms().and_then(|kms| kms.devices.get_mut(&node)) {
++            device.render_node = primary_gpu::render_node(node, &seat);
++        }
+         if let Err(err) = renderer::attach_renderer(state, node) {
+             tracing::warn!(%node,%err,"cannot composite on GPU, trying next candidate");
+             continue;
+diff --git a/crates/gpu/src/primary_gpu.rs b/crates/gpu/src/primary_gpu.rs
+index 10aa802..7980b66 100644
+--- a/crates/gpu/src/primary_gpu.rs
++++ b/crates/gpu/src/primary_gpu.rs
+@@ -32,6 +32,68 @@ pub struct GpuCandidate {
+     pub boot: bool,
  }
  
 +/// The node the compositing GPU `card` renders on. That is its own render
@@ -132,10 +117,10 @@ index 135207d..41d6ed5 100644
 +    .is_ok_and(|alias| alias.contains("framebuffer"))
 +}
 +
- /// The best candidate, by the order in the module documentation.
- pub fn choose(candidates: &[GpuCandidate]) -> Option<&GpuCandidate> {
-     candidates.iter().max_by_key(|candidate| {
-@@ -118,6 +180,35 @@ mod tests {
+ /// An override pins rendering only while that device is actually usable.
+ pub fn requested_device() -> Option<DrmNode> {
+     std::env::var_os(OVERRIDE_VARIABLE).and_then(|path| card_node(Path::new(&path)))
+@@ -139,6 +201,35 @@ mod tests {
          choose(candidates).and_then(|candidate| candidate.path.to_str())
      }
  

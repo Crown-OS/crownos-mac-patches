@@ -1,4 +1,4 @@
-From 5444e2053a26f2ba067dc7573a1e9fee1c45b706 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: aarav50 <83670811+aarav50@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 22:30:46 +0530
 Subject: [PATCH] fix(llts-android): wait with poll on Apple systems
@@ -8,74 +8,71 @@ waits with poll and rounds the timeout up to the next millisecond.
 
 Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
 ---
- crates/llts-android/src/util/readiness.rs | 43 ++++++++++++++++++++---
- 1 file changed, 38 insertions(+), 5 deletions(-)
+ crates/llts-android/src/util/readiness.rs | 51 ++++++++++++++++-------
+ 1 file changed, 35 insertions(+), 16 deletions(-)
 
 diff --git a/crates/llts-android/src/util/readiness.rs b/crates/llts-android/src/util/readiness.rs
-index 82a824c..e7140fb 100644
+index bbb6874..5d241bf 100644
 --- a/crates/llts-android/src/util/readiness.rs
 +++ b/crates/llts-android/src/util/readiness.rs
-@@ -6,15 +6,12 @@ const WATCHED: usize = 2;
- 
- /// Blocks until either descriptor is readable or `timeout` passes, with the nanosecond
- /// resolution of `ppoll(2)`: the pacer schedules packets well inside a millisecond.
-+#[cfg(any(target_os = "linux", target_os = "android"))]
- pub(crate) fn wait_readable(
-     descriptors: [RawFd; WATCHED],
-     timeout: Option<Duration>,
- ) -> io::Result<()> {
--    let mut watched = descriptors.map(|fd| libc::pollfd {
--        fd,
--        events: libc::POLLIN,
--        revents: 0,
+@@ -15,22 +15,41 @@ pub(crate) fn wait_readable(
+         events: libc::POLLIN,
+         revents: 0,
+     }));
+-    let timespec = timeout.map(|timeout| libc::timespec {
+-        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+-        tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
 -    });
-+    let mut watched = pollfds(descriptors);
-     let timespec = timeout.map(|timeout| libc::timespec {
-         tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
-         tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
-@@ -32,6 +29,42 @@ pub(crate) fn wait_readable(
-             std::ptr::null(),
-         )
-     };
-+    checked(ready)
-+}
-+
-+/// Apple systems have no `ppoll`. `poll` counts in milliseconds, so the wait goes up to the next
-+/// millisecond: the pacer then wakes at most 1 ms late, and never spins.
-+#[cfg(not(any(target_os = "linux", target_os = "android")))]
-+pub(crate) fn wait_readable(
-+    descriptors: [RawFd; WATCHED],
-+    timeout: Option<Duration>,
-+) -> io::Result<()> {
-+    let mut watched = pollfds(descriptors);
-+    let milliseconds = timeout.map_or(-1, |timeout| {
-+        let rounded_up = timeout.as_nanos().div_ceil(1_000_000);
-+        libc::c_int::try_from(rounded_up).unwrap_or(libc::c_int::MAX)
-+    });
-+    // SAFETY: `watched` is a live array of `WATCHED` pollfds.
-+    let ready = unsafe {
-+        libc::poll(
-+            watched.as_mut_ptr(),
-+            libc::nfds_t::try_from(WATCHED).unwrap_or(0),
-+            milliseconds,
-+        )
+-    let timespec_ptr = timespec
+-        .as_ref()
+-        .map_or(std::ptr::null(), std::ptr::from_ref);
+-    // SAFETY: `watched` is a live array of pollfds, the timespec (when present)
+-    // outlives the call, and a null signal mask keeps the thread's own.
+-    let ready = unsafe {
+-        libc::ppoll(
+-            watched.as_mut_ptr(),
+-            libc::nfds_t::try_from(watched.len()).unwrap_or(0),
+-            timespec_ptr,
+-            std::ptr::null(),
+-        )
++    #[cfg(any(target_os = "linux", target_os = "android"))]
++    let ready = {
++        let timespec = timeout.map(|timeout| libc::timespec {
++            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
++            tv_nsec: libc::c_long::from(timeout.subsec_nanos()),
++        });
++        let timespec_ptr = timespec
++            .as_ref()
++            .map_or(std::ptr::null(), std::ptr::from_ref);
++        // SAFETY: `watched` is a live array of pollfds, the timespec (when present)
++        // outlives the call, and a null signal mask keeps the thread's own.
++        unsafe {
++            libc::ppoll(
++                watched.as_mut_ptr(),
++                libc::nfds_t::try_from(watched.len()).unwrap_or(0),
++                timespec_ptr,
++                std::ptr::null(),
++            )
++        }
 +    };
-+    checked(ready)
-+}
-+
-+fn pollfds(descriptors: [RawFd; WATCHED]) -> [libc::pollfd; WATCHED] {
-+    descriptors.map(|fd| libc::pollfd {
-+        fd,
-+        events: libc::POLLIN,
-+        revents: 0,
-+    })
-+}
-+
-+/// An interrupted wait is a normal wake-up.
-+fn checked(ready: libc::c_int) -> io::Result<()> {
++    // Apple systems lack ppoll. Round up to avoid spinning on sub-ms waits.
++    #[cfg(not(any(target_os = "linux", target_os = "android")))]
++    let ready = {
++        let milliseconds = timeout.map_or(-1, |timeout| {
++            let rounded_up = timeout.as_nanos().div_ceil(1_000_000);
++            libc::c_int::try_from(rounded_up).unwrap_or(libc::c_int::MAX)
++        });
++        // SAFETY: watched holds the initialized pollfds for the entire call.
++        unsafe {
++            libc::poll(
++                watched.as_mut_ptr(),
++                libc::nfds_t::try_from(watched.len()).unwrap_or(0),
++                milliseconds,
++            )
++        }
+     };
      if ready < 0 {
          let error = io::Error::last_os_error();
-         if error.kind() != io::ErrorKind::Interrupted {
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 

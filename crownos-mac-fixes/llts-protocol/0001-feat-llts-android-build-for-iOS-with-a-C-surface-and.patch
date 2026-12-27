@@ -1,4 +1,4 @@
-From f57cd3a2f1a9a8004343caaedc0e4c7bb77119f8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: aarav50 <83670811+aarav50@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 16:00:23 +0000
 Subject: [PATCH] feat(llts-android): build for iOS with a C surface and pushed
@@ -283,10 +283,10 @@ index 2c76a98..335ce9f 100644
  
  /// Creates the input `Surface` for the encoder of video stream `index` to `peer`, which a
 diff --git a/crates/llts-android/src/bridge/mod.rs b/crates/llts-android/src/bridge/mod.rs
-index b2849dc..78577bc 100644
+index 24cc660..4596fba 100644
 --- a/crates/llts-android/src/bridge/mod.rs
 +++ b/crates/llts-android/src/bridge/mod.rs
-@@ -11,7 +11,6 @@ pub mod lifecycle;
+@@ -12,7 +12,6 @@ pub mod lifecycle;
  pub mod media;
  pub mod pairing;
  mod policy;
@@ -1064,7 +1064,7 @@ index 0000000..9c1bb60
 +    let _ = std::fs::remove_dir_all(directory);
 +}
 diff --git a/crates/llts-android/src/command/mod.rs b/crates/llts-android/src/command/mod.rs
-index 4ee17b8..090d790 100644
+index f6e7ef9..937e23d 100644
 --- a/crates/llts-android/src/command/mod.rs
 +++ b/crates/llts-android/src/command/mod.rs
 @@ -15,6 +15,7 @@ use llts_signaling::discovery::Beacon;
@@ -1075,7 +1075,7 @@ index 4ee17b8..090d790 100644
  pub(crate) use parse::{
      parse_beacon, parse_feature, parse_feature_request, parse_ip_addresses, parse_peer_command,
      parse_socket_addresses, parse_topic,
-@@ -45,12 +46,20 @@ pub(crate) enum Command {
+@@ -64,12 +65,20 @@ pub(crate) enum Command {
          peer: DeviceId,
          batch: Vec<u8>,
      },
@@ -2088,7 +2088,7 @@ index 59b5bdb..fdf077d 100644
      INSTANCES.lock().unwrap_or_else(PoisonError::into_inner)
  }
 diff --git a/crates/llts-android/src/runtime/event_loop.rs b/crates/llts-android/src/runtime/event_loop.rs
-index a5bb5d9..3fcf42f 100644
+index 82a9ff8..cff7e77 100644
 --- a/crates/llts-android/src/runtime/event_loop.rs
 +++ b/crates/llts-android/src/runtime/event_loop.rs
 @@ -12,7 +12,7 @@ use super::SharedAdvertisements;
@@ -2100,7 +2100,7 @@ index a5bb5d9..3fcf42f 100644
  use crate::store::{FfspLinks, PeerFeatureStore};
  use crate::util::clock::NodeClock;
  use crate::util::readiness::wait_readable;
-@@ -42,6 +42,7 @@ pub(super) struct Wiring {
+@@ -44,6 +44,7 @@ pub(super) struct Wiring {
      pub(super) waker: Waker,
      pub(super) events: SyncSender<String>,
      pub(super) advertisements: SharedAdvertisements,
@@ -2108,7 +2108,7 @@ index a5bb5d9..3fcf42f 100644
  }
  
  /// Remote input of every feature travels on the session's first input stream, which both ends
-@@ -67,7 +68,7 @@ impl EventLoop {
+@@ -69,7 +70,7 @@ impl EventLoop {
          Self {
              driver,
              node,
@@ -2118,7 +2118,7 @@ index a5bb5d9..3fcf42f 100644
              features,
              ffsp,
 diff --git a/crates/llts-android/src/runtime/mod.rs b/crates/llts-android/src/runtime/mod.rs
-index 00872ee..71f850e 100644
+index 53056a9..593fa45 100644
 --- a/crates/llts-android/src/runtime/mod.rs
 +++ b/crates/llts-android/src/runtime/mod.rs
 @@ -31,6 +31,7 @@ use crate::command::Command;
@@ -2142,14 +2142,15 @@ index 00872ee..71f850e 100644
      thread: Mutex<Option<JoinHandle<()>>>,
  }
  
-@@ -97,12 +104,14 @@ impl Instance {
+@@ -134,6 +141,7 @@ impl Instance {
+         let port = driver.local_addr()?.port();
          let _ = events.try_send(event_json::ready(&node.id(), port));
          let _ = events.try_send(event_json::app_event(&AppEvent::DevicesChanged, &node));
-         let advertisements = SharedAdvertisements::default();
 +        let media = MediaInbox::default();
          let wiring = Wiring {
+             files,
              commands: command_queue,
-             wake,
+@@ -141,6 +149,7 @@ impl Instance {
              waker: waker.clone(),
              events,
              advertisements: advertisements.clone(),
@@ -2157,7 +2158,7 @@ index 00872ee..71f850e 100644
          };
          let thread = thread::Builder::new()
              .name("llts".to_owned())
-@@ -115,6 +124,7 @@ impl Instance {
+@@ -153,6 +162,7 @@ impl Instance {
              waker,
              events: Mutex::new(event_queue),
              advertisements,
@@ -2165,7 +2166,7 @@ index 00872ee..71f850e 100644
              thread: Mutex::new(Some(thread)),
          })
      }
-@@ -149,6 +159,12 @@ impl Instance {
+@@ -187,6 +197,12 @@ impl Instance {
          events.recv().ok()
      }
  
@@ -2191,5 +2192,5 @@ index 1bee687..e07f5c3 100644
  pub(crate) mod stream;
  pub(crate) mod wake;
 -- 
-2.56.1
+2.54.0 (Apple Git-157)
 
