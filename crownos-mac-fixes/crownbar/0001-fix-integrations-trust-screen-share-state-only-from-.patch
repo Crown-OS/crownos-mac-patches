@@ -24,7 +24,7 @@ Signed-off-by: aarav50 <83670811+aarav50@users.noreply.github.com>
  create mode 100644 crates/integrations/src/util/bus_owner.rs
 
 diff --git a/crates/integrations/src/live/board.rs b/crates/integrations/src/live/board.rs
-index 6cc223e..89ecbeb 100644
+index 6a16014..ea3548c 100644
 --- a/crates/integrations/src/live/board.rs
 +++ b/crates/integrations/src/live/board.rs
 @@ -1,7 +1,7 @@
@@ -51,7 +51,7 @@ index 6cc223e..89ecbeb 100644
  /// Every live activity, and which of them hold a chip.
  ///
  /// Seating is sticky: an activity keeps its chip until it retires, so chips
-@@ -75,7 +83,9 @@ impl Board {
+@@ -71,7 +79,9 @@ impl Board {
              return Presentation::Compact;
          }
          let mut ranked = seated;
@@ -62,7 +62,7 @@ index 6cc223e..89ecbeb 100644
          match ranked
              .iter()
              .take(COMPACT_CHIPS)
-@@ -121,7 +131,7 @@ impl Board {
+@@ -117,7 +127,7 @@ impl Board {
              }
              None => true,
          });
@@ -71,7 +71,7 @@ index 6cc223e..89ecbeb 100644
  
          for arrival in waiting {
              let weakest = self
-@@ -131,13 +141,13 @@ impl Board {
+@@ -127,13 +137,13 @@ impl Board {
                  .filter_map(|(index, chip)| Some((index, chip.as_ref()?)))
                  .min_by_key(|(_, seated)| {
                      (
@@ -88,8 +88,8 @@ index 6cc223e..89ecbeb 100644
 +                && seat_rank(&arrival) > rank
              {
                  self.chips[index] = Some(arrival);
-             }
-@@ -166,6 +176,26 @@ mod tests {
+             } else {
+@@ -164,6 +174,26 @@ mod tests {
              .collect()
      }
  
@@ -351,7 +351,7 @@ index a797d51..e295c1b 100644
  pub mod deadline;
  pub mod epoch;
 diff --git a/crates/widgets/src/screencast.rs b/crates/widgets/src/screencast.rs
-index 65c09ed..987a055 100644
+index 815804c..6ab56aa 100644
 --- a/crates/widgets/src/screencast.rs
 +++ b/crates/widgets/src/screencast.rs
 @@ -14,7 +14,7 @@ use crate::{
@@ -360,13 +360,13 @@ index 65c09ed..987a055 100644
  use crownbar_integrations::{
 -    Services,
 +    Availability, Services,
+     live::Origin,
      screencast::{Cast, ScreencastCommand, ScreencastState, SourceKind},
  };
- 
-@@ -59,6 +59,7 @@ impl BarWidget for ScreencastWidget {
+@@ -71,6 +71,7 @@ impl BarWidget for ScreencastWidget {
  
      fn visible(&self) -> bool {
-         !self.screencast.casts.is_empty()
+         !self.covered && !self.screencast.casts.is_empty()
 +            || matches!(self.screencast.availability, Availability::Degraded(_))
      }
  
